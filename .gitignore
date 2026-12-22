@@ -1,0 +1,24 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+
+# Native shared libraries & auto-generated tool binaries (>100 MB libmpv DLL)
+libmpv*.dll
+mpv*.dll
+bin/
+
+# Downloaded user clips & sidecars (keep empty clips/ directory)
+clips/*
+!clips/.gitkeep
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.tmp
+*.opencv_tmp.mp4
