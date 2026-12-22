@@ -39,10 +39,36 @@ SUNXDS_CLASS_NAMES: dict[int, str] = {
     9: "fire",
 }
 
+SKELETON_EDGES: tuple[tuple[str, str], ...] = (
+    ("head", "neck"),
+    ("neck", "chest"),
+    ("neck", "left_shoulder"),
+    ("neck", "right_shoulder"),
+    ("left_shoulder", "left_limb"),
+    ("right_shoulder", "right_limb"),
+    ("chest", "pelvis"),
+    ("pelvis", "left_leg"),
+    ("pelvis", "right_leg"),
+)
+
+
+def resolve_compute_device(use_gpu: bool = True) -> tuple[Any, str, bool]:
+    """Resolve PyTorch CUDA vs CPU execution device: returns ``(device, label, use_half)``."""
+    if use_gpu:
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                dev_name = torch.cuda.get_device_name(0)
+                return 0, f"CUDA ({dev_name})", True
+        except Exception:
+            pass
+    return "cpu", "CPU", False
+
 
 @dataclass
 class DetectedBox:
-    """Single tracked detection within a video frame."""
+    """Single tracked detection within a video frame (with optional 9-bone skeleton keypoints)."""
 
     track_id: int
     class_id: int
@@ -50,6 +76,7 @@ class DetectedBox:
     conf: float
     bbox: tuple[float, float, float, float]  # (x1, y1, x2, y2) in video pixels
     center: tuple[float, float]  # (cx, cy) in video pixels
+    keypoints: dict[str, tuple[float, float, float]] = field(default_factory=dict)  # bone -> (x, y, conf)
 
     @property
     def width(self) -> float:
@@ -60,7 +87,7 @@ class DetectedBox:
         return max(1.0, self.bbox[3] - self.bbox[1])
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "track_id": int(self.track_id),
             "class_id": int(self.class_id),
             "class_name": self.class_name,
@@ -68,11 +95,24 @@ class DetectedBox:
             "bbox": [round(float(v), 2) for v in self.bbox],
             "center": [round(float(v), 2) for v in self.center],
         }
+        if self.keypoints:
+            payload["keypoints"] = {
+                k: [round(float(pt[0]), 1), round(float(pt[1]), 1), round(float(pt[2]), 2)]
+                for k, pt in self.keypoints.items()
+            }
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DetectedBox:
         bbox = tuple(float(v) for v in data["bbox"])
         center = tuple(float(v) for v in data["center"])
+        raw_kp = data.get("keypoints") or {}
+        keypoints: dict[str, tuple[float, float, float]] = {}
+        if isinstance(raw_kp, dict):
+            for k, vals in raw_kp.items():
+                if isinstance(vals, (list, tuple)) and len(vals) >= 2:
+                    c_val = float(vals[2]) if len(vals) >= 3 else 0.5
+                    keypoints[str(k)] = (float(vals[0]), float(vals[1]), c_val)
         return cls(
             track_id=int(data["track_id"]),
             class_id=int(data["class_id"]),
@@ -80,6 +120,7 @@ class DetectedBox:
             conf=float(data["conf"]),
             bbox=(bbox[0], bbox[1], bbox[2], bbox[3]),
             center=(center[0], center[1]),
+            keypoints=keypoints,
         )
 
 
@@ -92,6 +133,7 @@ class RawFrameInference:
     boxes: list[DetectedBox] = field(default_factory=list)
     camera_delta: tuple[float, float] = (0.0, 0.0)  # (cam_dx, cam_dy) background shift in px
     is_duplicate: bool = False  # True when OBS/YouTube/Twitch repeated an identical encoder frame
+    shot_fired: bool = False  # True on transient weapon muzzle-flash / reticle hitmarker spike
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -102,6 +144,8 @@ class RawFrameInference:
         }
         if self.is_duplicate:
             payload["is_duplicate"] = True
+        if self.shot_fired:
+            payload["shot_fired"] = True
         return payload
 
     @classmethod
@@ -113,6 +157,7 @@ class RawFrameInference:
             boxes=[DetectedBox.from_dict(b) for b in data.get("boxes", [])],
             camera_delta=(float(cam[0]), float(cam[1])),
             is_duplicate=bool(data.get("is_duplicate", False)),
+            shot_fired=bool(data.get("shot_fired", False)),
         )
 
 
@@ -684,14 +729,285 @@ def _letterbox_bgr(
     return padded, scale, (float(left), float(top))
 
 
+def synthesize_anatomical_rig(
+    box: DetectedBox,
+    head_centers: list[tuple[float, float]] | None = None,
+) -> dict[str, tuple[float, float, float]]:
+    """Build proportional FPS character skeleton anchors anchored to any detected head + player box.
+
+    Suppresses lower-body joints automatically when ``height / width < 1.35`` (indicating an
+    upper-body / head-glitch peek behind cover rather than a full standing silhouette).
+    """
+    x1, y1, x2, y2 = box.bbox
+    bw = max(4.0, x2 - x1)
+    bh = max(6.0, y2 - y1)
+    cx = 0.5 * (x1 + x2)
+
+    hx = cx
+    hy = y1 + 0.135 * bh
+    head_conf = 0.48
+    if head_centers:
+        for hcx, hcy in head_centers:
+            if (x1 - 10.0 <= hcx <= x2 + 10.0) and (y1 - 14.0 <= hcy <= y1 + 0.45 * bh):
+                hx, hy = hcx, hcy
+                head_conf = 0.85
+                break
+
+    neck_x = 0.65 * hx + 0.35 * cx
+    neck_y = max(hy + 0.05 * bh, y1 + 0.20 * bh)
+    sh_y = max(neck_y + 0.02 * bh, y1 + 0.245 * bh)
+    chest_y = max(sh_y + 0.06 * bh, y1 + 0.34 * bh)
+
+    rig: dict[str, tuple[float, float, float]] = {
+        "head": (hx, hy, head_conf),
+        "neck": (neck_x, neck_y, 0.46),
+        "left_shoulder": (cx - 0.27 * bw, sh_y, 0.46),
+        "right_shoulder": (cx + 0.27 * bw, sh_y, 0.46),
+        "chest": (cx, chest_y, 0.48),
+        "left_limb": (cx - 0.36 * bw, y1 + 0.44 * bh, 0.42),
+        "right_limb": (cx + 0.36 * bw, y1 + 0.44 * bh, 0.42),
+    }
+    if (bh / bw) >= 1.35:
+        rig["pelvis"] = (cx, y1 + 0.55 * bh, 0.45)
+        rig["left_leg"] = (cx - 0.18 * bw, y1 + 0.78 * bh, 0.40)
+        rig["right_leg"] = (cx + 0.18 * bw, y1 + 0.78 * bh, 0.40)
+    return rig
+
+
+class ShotTransientEstimator:
+    """Lightweight visual transient detector for weapon muzzle flashes and reticle hitmarkers."""
+
+    def __init__(self) -> None:
+        self._hit_hist: list[float] = []
+        self._muz_hist: list[float] = []
+        self._bg_hist: list[float] = []
+        self._cooldown: int = 0
+
+    def reset(self) -> None:
+        self._hit_hist.clear()
+        self._muz_hist.clear()
+        self._bg_hist.clear()
+        self._cooldown = 0
+
+    def update(self, frame_bgr: np.ndarray) -> bool:
+        h, w = frame_bgr.shape[:2]
+        if h < 80 or w < 80:
+            return False
+
+        cx, cy = w // 2, h // 2
+        r_in, r_out = max(4, int(min(w, h) * 0.006)), max(12, int(min(w, h) * 0.022))
+        patch = frame_bgr[max(0, cy - r_out) : min(h, cy + r_out), max(0, cx - r_out) : min(w, cx + r_out)]
+        gray_hit = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32) if patch.size else np.zeros((4, 4), np.float32)
+        ph, pw = gray_hit.shape[:2]
+        if ph > 2 * r_in and pw > 2 * r_in:
+            gray_hit[ph // 2 - r_in : ph // 2 + r_in, pw // 2 - r_in : pw // 2 + r_in] = 0.0
+        hit_p96 = float(np.percentile(gray_hit, 96.0)) if gray_hit.size else 0.0
+
+        # Muzzle flash zone (lower-center & right-handed viewmodel barrel region)
+        muz_roi = frame_bgr[int(h * 0.54) : int(h * 0.84), int(w * 0.46) : int(w * 0.78)]
+        muz_p98 = float(np.percentile(muz_roi, 98.5)) if muz_roi.size else 0.0
+
+        # Global upper-world baseline to reject camera cuts / flashbangs / explosions
+        bg_roi = frame_bgr[int(h * 0.14) : int(h * 0.42), int(w * 0.15) : int(w * 0.85)]
+        bg_mean = float(np.mean(bg_roi)) if bg_roi.size else 0.0
+
+        fired = False
+        if self._cooldown > 0:
+            self._cooldown -= 1
+        elif len(self._hit_hist) >= 4:
+            hit_base = float(np.median(self._hit_hist[-6:]))
+            muz_base = float(np.median(self._muz_hist[-6:]))
+            bg_base = float(np.median(self._bg_hist[-6:]))
+            bg_jump = abs(bg_mean - bg_base)
+
+            hitmarker_spike = (hit_p96 - hit_base) >= 34.0 and hit_p96 >= 195.0 and bg_jump < 16.0
+            muzzle_spike = (muz_p98 - muz_base) >= 38.0 and muz_p98 >= 220.0 and bg_jump < 18.0
+            if hitmarker_spike or muzzle_spike:
+                fired = True
+                self._cooldown = 3
+
+        self._hit_hist.append(hit_p96)
+        self._muz_hist.append(muz_p98)
+        self._bg_hist.append(bg_mean)
+        if len(self._hit_hist) > 12:
+            self._hit_hist.pop(0)
+            self._muz_hist.pop(0)
+            self._bg_hist.pop(0)
+        return fired
+
+
+class PoseSkeletonEstimator:
+    """Cropped-ROI YOLOv8-Pose 17-keypoint estimator fused with head-locked FPS anatomical anchors."""
+
+    def __init__(self, pose_model_path: str | Path | None, use_gpu: bool = True) -> None:
+        self.pose_model_path = Path(pose_model_path) if pose_model_path else None
+        self._model: Any = None
+        self._device, self.device_label, self._half = resolve_compute_device(use_gpu=use_gpu)
+        if self.pose_model_path and self.pose_model_path.exists():
+            try:
+                from ultralytics import YOLO
+
+                self._model = YOLO(str(self.pose_model_path), task="pose")
+            except Exception as exc:
+                logger.warning("Could not load pose model %s (%s); using proportional rig fallback.", self.pose_model_path, exc)
+                self._model = None
+
+    def populate_keypoints(
+        self,
+        frame_bgr: np.ndarray,
+        boxes: list[DetectedBox],
+        target_class_ids: set[int],
+        head_class_ids: set[int],
+    ) -> None:
+        """Populate 9-bone ``keypoints`` on tracked enemy boxes (neural pose on nearest targets + rig fallback)."""
+        if not boxes:
+            return
+        h, w = frame_bgr.shape[:2]
+        screen_cx, screen_cy = 0.5 * w, 0.5 * h
+        diag_scale = math.hypot(w, h) / math.hypot(1920.0, 1080.0)
+        max_pose_dist = 540.0 * max(0.55, diag_scale)
+
+        head_centers = [b.center for b in boxes if b.class_id in head_class_ids]
+        enemy_boxes = [
+            b for b in boxes if (b.class_id in target_class_ids and b.class_id not in head_class_ids)
+        ]
+        if not enemy_boxes:
+            return
+
+        # Always initialize proportional rig first so every enemy has clean joint coordinates
+        for eb in enemy_boxes:
+            eb.keypoints = synthesize_anatomical_rig(eb, head_centers=head_centers)
+
+        if self._model is None:
+            return
+
+        # Run neural YOLOv8-Pose on up to 3 enemy silhouettes closest to the crosshair
+        ranked = sorted(
+            enemy_boxes,
+            key=lambda b: math.hypot(b.center[0] - screen_cx, b.center[1] - screen_cy),
+        )
+        for eb in ranked[:3]:
+            if eb.width < 13.0 or eb.height < 20.0:
+                continue
+            if math.hypot(eb.center[0] - screen_cx, eb.center[1] - screen_cy) > max_pose_dist:
+                continue
+
+            x1, y1, x2, y2 = eb.bbox
+            pad_x = max(16.0, eb.width * 0.45)
+            pad_y = max(16.0, eb.height * 0.28)
+            cx1, cy1 = max(0, int(x1 - pad_x)), max(0, int(y1 - pad_y))
+            cx2, cy2 = min(w, int(x2 + pad_x)), min(h, int(y2 + pad_y))
+            if (cx2 - cx1) < 16 or (cy2 - cy1) < 20:
+                continue
+
+            crop = frame_bgr[cy1:cy2, cx1:cx2]
+            try:
+                res_list = self._model.predict(
+                    source=crop,
+                    imgsz=256,
+                    conf=0.20,
+                    device=self._device,
+                    verbose=False,
+                )
+            except Exception:
+                continue
+            if not res_list or res_list[0].keypoints is None or len(res_list[0].keypoints.data) == 0:
+                continue
+
+            pr = res_list[0]
+            p_boxes = pr.boxes.xyxy.detach().cpu().numpy() if pr.boxes is not None else np.empty((0, 4))
+            kpts_all = pr.keypoints.data.detach().cpu().numpy()
+
+            best_idx = -1
+            best_dist = 1e9
+            for idx_p in range(len(kpts_all)):
+                if idx_p < len(p_boxes):
+                    px1, py1, px2, py2 = p_boxes[idx_p]
+                    pcx = cx1 + 0.5 * float(px1 + px2)
+                    pcy = cy1 + 0.5 * float(py1 + py2)
+                else:
+                    valid_pts = kpts_all[idx_p][kpts_all[idx_p, :, 2] >= 0.25]
+                    if len(valid_pts) == 0:
+                        continue
+                    pcx = cx1 + float(np.mean(valid_pts[:, 0]))
+                    pcy = cy1 + float(np.mean(valid_pts[:, 1]))
+                d_center = math.hypot(pcx - eb.center[0], pcy - eb.center[1])
+                if d_center <= max(eb.width, eb.height) * 0.65 and d_center < best_dist:
+                    best_dist = d_center
+                    best_idx = idx_p
+
+            if best_idx < 0:
+                continue
+
+            kp = kpts_all[best_idx]  # (17, 3): COCO [nose, l_eye, r_eye, l_ear, r_ear, l_sh, r_sh, l_el, r_el, l_wr, r_wr, l_hip, r_hip, l_kn, r_kn, l_an, r_an]
+
+            def _pt(i: int, min_c: float = 0.28) -> tuple[float, float, float] | None:
+                if i < len(kp) and float(kp[i, 2]) >= min_c:
+                    gx = float(cx1 + kp[i, 0])
+                    gy = float(cy1 + kp[i, 1])
+                    if (x1 - 12.0 <= gx <= x2 + 12.0) and (y1 - 12.0 <= gy <= y2 + 12.0):
+                        return (gx, gy, float(kp[i, 2]))
+                return None
+
+            # Head from nose / eyes
+            head_pts = [p for p in (_pt(0), _pt(1), _pt(2)) if p is not None]
+            if head_pts:
+                eb.keypoints["head"] = (
+                    float(np.mean([p[0] for p in head_pts])),
+                    float(np.mean([p[1] for p in head_pts])),
+                    float(max(p[2] for p in head_pts)),
+                )
+
+            l_sh = _pt(5)
+            r_sh = _pt(6)
+            if l_sh is not None:
+                eb.keypoints["left_shoulder"] = l_sh
+            if r_sh is not None:
+                eb.keypoints["right_shoulder"] = r_sh
+            if l_sh is not None and r_sh is not None:
+                sh_mid_x = 0.5 * (l_sh[0] + r_sh[0])
+                sh_mid_y = 0.5 * (l_sh[1] + r_sh[1])
+                sh_conf = 0.5 * (l_sh[2] + r_sh[2])
+                hx, hy, _ = eb.keypoints["head"]
+                eb.keypoints["neck"] = (0.4 * hx + 0.6 * sh_mid_x, 0.35 * hy + 0.65 * sh_mid_y, sh_conf)
+
+            # Arms / limbs (prefer elbow, fallback wrist)
+            l_arm = _pt(7) or _pt(9)
+            r_arm = _pt(8) or _pt(10)
+            if l_arm is not None:
+                eb.keypoints["left_limb"] = l_arm
+            if r_arm is not None:
+                eb.keypoints["right_limb"] = r_arm
+
+            l_hip = _pt(11)
+            r_hip = _pt(12)
+            if l_hip is not None and r_hip is not None:
+                px = 0.5 * (l_hip[0] + r_hip[0])
+                py = 0.5 * (l_hip[1] + r_hip[1])
+                pconf = 0.5 * (l_hip[2] + r_hip[2])
+                eb.keypoints["pelvis"] = (px, py, pconf)
+                nx, ny, _ = eb.keypoints["neck"]
+                eb.keypoints["chest"] = (0.55 * nx + 0.45 * px, 0.58 * ny + 0.42 * py, pconf)
+
+            l_leg = _pt(13) or _pt(15)
+            r_leg = _pt(14) or _pt(16)
+            if l_leg is not None:
+                eb.keypoints["left_leg"] = l_leg
+            if r_leg is not None:
+                eb.keypoints["right_leg"] = r_leg
+
+
 class YoloDetector:
-    """Unified YOLOv8 detector supporting ``.pt`` (Ultralytics) and ``.onnx`` (ONNX Runtime) with ByteTrack."""
+    """Unified YOLOv8 detector supporting ``.pt`` (Ultralytics) and ``.onnx`` (ONNX Runtime) with ByteTrack + Pose."""
 
     def __init__(
         self,
         model_path: str | Path,
         conf_thresh: float = 0.35,
         iou_thresh: float = 0.45,
+        use_gpu: bool = True,
+        pose_enabled: bool = True,
+        pose_model_path: str | Path | None = None,
     ) -> None:
         self.model_path = Path(model_path)
         if not self.model_path.exists():
@@ -700,8 +1016,11 @@ class YoloDetector:
         self.conf_thresh = float(conf_thresh)
         self.iou_thresh = float(iou_thresh)
         self.low_conf_thresh = min(0.14, self.conf_thresh * 0.5)
+        self.use_gpu = bool(use_gpu)
+        self.pose_enabled = bool(pose_enabled)
         self.backend = self.model_path.suffix.lower()
 
+        self._torch_device, self.device_label, self._torch_half = resolve_compute_device(use_gpu=self.use_gpu)
         self._pt_model: Any = None
         self._ort_session: Any = None
         self._ort_input_name: str = ""
@@ -709,11 +1028,21 @@ class YoloDetector:
         self._ort_fp16: bool = False
 
         self.names: dict[int, str] = inspect_model_classes(self.model_path)
+        mapped = auto_map_classes(self.names)
+        self._head_class_ids: set[int] = set(mapped.head)
+        self._target_class_ids: set[int] = set(mapped.active_class_ids(self.names))
+
         self.tracker = ByteTrackerEngine(
             high_thresh=self.conf_thresh,
             low_thresh=self.low_conf_thresh,
         )
         self.cam_estimator = CameraMotionEstimator()
+        self.shot_estimator = ShotTransientEstimator()
+        self.pose_estimator: PoseSkeletonEstimator | None = (
+            PoseSkeletonEstimator(pose_model_path=pose_model_path, use_gpu=self.use_gpu)
+            if self.pose_enabled
+            else None
+        )
         self._last_boxes: list[DetectedBox] = []
         self._load_backend()
 
@@ -727,7 +1056,12 @@ class YoloDetector:
 
             available = ort.get_available_providers()
             providers: list[str] = []
-            for preferred in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"):
+            preferred_order = (
+                ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider")
+                if self.use_gpu
+                else ("CPUExecutionProvider",)
+            )
+            for preferred in preferred_order:
                 if preferred in available:
                     providers.append(preferred)
             if not providers:
@@ -735,9 +1069,22 @@ class YoloDetector:
 
             sess_opts = ort.SessionOptions()
             sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            self._ort_session = ort.InferenceSession(
-                str(self.model_path), sess_options=sess_opts, providers=providers
-            )
+            try:
+                self._ort_session = ort.InferenceSession(
+                    str(self.model_path), sess_options=sess_opts, providers=providers
+                )
+            except Exception:
+                self._ort_session = ort.InferenceSession(
+                    str(self.model_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
+                )
+            active_prov = self._ort_session.get_providers()
+            if "CUDAExecutionProvider" in active_prov:
+                self.device_label = "ONNX CUDA"
+            elif "DmlExecutionProvider" in active_prov:
+                self.device_label = "ONNX DirectML"
+            else:
+                self.device_label = "ONNX CPU"
+
             inp = self._ort_session.get_inputs()[0]
             self._ort_input_name = inp.name
             self._ort_fp16 = "float16" in str(inp.type).lower()
@@ -750,9 +1097,10 @@ class YoloDetector:
             raise ValueError(f"Unsupported model extension '{self.backend}'. Expected .pt or .onnx.")
 
     def reset_state(self) -> None:
-        """Reset ByteTrack IDs and camera motion state before analyzing a new video."""
+        """Reset ByteTrack IDs, shot transient history, and camera motion state before analyzing a new video."""
         self.tracker.reset()
         self.cam_estimator.reset()
+        self.shot_estimator.reset()
         self._last_boxes = []
 
     def _infer_pt_raw(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -760,6 +1108,7 @@ class YoloDetector:
             source=frame_bgr,
             conf=self.low_conf_thresh,
             iou=self.iou_thresh,
+            device=self._torch_device,
             verbose=False,
         )
         if not results or results[0].boxes is None or len(results[0].boxes) == 0:
@@ -867,7 +1216,10 @@ class YoloDetector:
                 boxes=list(self._last_boxes),
                 camera_delta=(0.0, 0.0),
                 is_duplicate=True,
+                shot_fired=False,
             )
+
+        shot_fired = self.shot_estimator.update(frame_bgr)
 
         if self.backend == ".pt":
             xyxy, confs, cls_ids = self._infer_pt_raw(frame_bgr)
@@ -899,6 +1251,14 @@ class YoloDetector:
                 )
             )
 
+        if self.pose_estimator is not None and boxes:
+            self.pose_estimator.populate_keypoints(
+                frame_bgr=frame_bgr,
+                boxes=boxes,
+                target_class_ids=self._target_class_ids,
+                head_class_ids=self._head_class_ids,
+            )
+
         self._last_boxes = boxes
         return RawFrameInference(
             frame_idx=frame_idx,
@@ -906,4 +1266,5 @@ class YoloDetector:
             boxes=boxes,
             camera_delta=cam_shift,
             is_duplicate=False,
+            shot_fired=shot_fired,
         )

@@ -123,7 +123,7 @@ def build_clipguard_mcp_server(bridge: MCPBridge) -> MCPServer:
             loop_b_s=loop_b_s,
         )
 
-    @mcp.tool(description="Update heuristic preset ('Strict', 'Balanced', 'Lenient'), fine-grained thresholds, crosshair X/Y offset, or viewport overlay toggles; instantly re-scores cached detections.")
+    @mcp.tool(description="Update heuristic preset ('Strict', 'Balanced', 'Lenient'), fine-grained kinematic/closet thresholds (including graze_band_px, soft_lock_lag_ms, target_switch_max_ms), GPU/Pose toggles, crosshair X/Y offset, or viewport overlay toggles; instantly re-scores cached detections.")
     async def configure_detector(
         preset: str | None = None,
         min_snap_vel: float | None = None,
@@ -131,10 +131,16 @@ def build_clipguard_mcp_server(bridge: MCPBridge) -> MCPServer:
         lock_radius_px: float | None = None,
         min_lock_frames: int | None = None,
         linearity_thresh: float | None = None,
+        graze_band_px: float | None = None,
+        soft_lock_lag_ms: float | None = None,
+        target_switch_max_ms: float | None = None,
         yolo_conf: float | None = None,
+        pose_enabled: bool | None = None,
+        use_gpu: bool | None = None,
         crosshair_offset_x: int | None = None,
         crosshair_offset_y: int | None = None,
         show_boxes: bool | None = None,
+        show_skeleton: bool | None = None,
         show_trail: bool | None = None,
         show_vector: bool | None = None,
         show_hud: bool | None = None,
@@ -150,12 +156,20 @@ def build_clipguard_mcp_server(bridge: MCPBridge) -> MCPServer:
             thresh["min_lock_frames"] = float(min_lock_frames)
         if linearity_thresh is not None:
             thresh["linearity_thresh"] = float(linearity_thresh)
+        if graze_band_px is not None:
+            thresh["graze_band_px"] = float(graze_band_px)
+        if soft_lock_lag_ms is not None:
+            thresh["soft_lock_lag_ms"] = float(soft_lock_lag_ms)
+        if target_switch_max_ms is not None:
+            thresh["target_switch_max_ms"] = float(target_switch_max_ms)
         if yolo_conf is not None:
             thresh["yolo_conf"] = float(yolo_conf)
 
         overlays: dict[str, bool] = {}
         if show_boxes is not None:
             overlays["boxes"] = bool(show_boxes)
+        if show_skeleton is not None:
+            overlays["skeleton"] = bool(show_skeleton)
         if show_trail is not None:
             overlays["aim_trail"] = bool(show_trail)
         if show_vector is not None:
@@ -169,6 +183,8 @@ def build_clipguard_mcp_server(bridge: MCPBridge) -> MCPServer:
             crosshair_offset_x=crosshair_offset_x,
             crosshair_offset_y=crosshair_offset_y,
             overlays=overlays or None,
+            pose_enabled=pose_enabled,
+            use_gpu=use_gpu,
         )
 
     @mcp.tool(description="Run YOLOv8 + ByteTrack + kinematic anomaly analysis on the loaded clip (or active [IN, OUT] trim range) and return the scored clip summary.")
@@ -207,7 +223,7 @@ def build_clipguard_mcp_server(bridge: MCPBridge) -> MCPServer:
     # 3. Real-Time Telemetry, Forensics, Visual Capture & Export
     # -------------------------------------------------------------------
 
-    @mcp.tool(description="Get overall Clip Risk Score (0-100), verdict tier, RED/ORANGE/YELLOW counts, effective FPS, and all flagged events.")
+    @mcp.tool(description="Get overall Clip Risk Score (0-100), verdict tier, RED/ORANGE/YELLOW counts, effective FPS, statistical legitbot behavior_profile, and all flagged events.")
     def get_clip_summary(
         severity_filter: str = "ALL",
         include_false_positives: bool = True,
@@ -216,6 +232,10 @@ def build_clipguard_mcp_server(bridge: MCPBridge) -> MCPServer:
             severity_filter=severity_filter,
             include_false_positives=include_false_positives,
         )
+
+    @mcp.tool(description="Get the clip-wide humanized/closet aimbot statistical profile: fast flick count, average graze distance (mean/std/CV), J-hook relock rate & shot sync count, skeleton bone dwell breakdown, shoulder-to-shoulder bone hops, strafe-reversal phase lag (ms), and ESP auto-switch latency.")
+    def get_legitbot_profile() -> dict[str, Any]:
+        return bridge.read_legitbot_profile()
 
     @mcp.tool(description="Read compact rolling per-frame kinematic telemetry around the current playhead (or center_time_s). Use stride (e.g. 2 or 3) or max_frames to keep context light; set include_bbox=True only when raw bbox coordinates are needed.")
     def get_live_telemetry(

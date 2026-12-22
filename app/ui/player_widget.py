@@ -44,6 +44,7 @@ from app.core.analyzer import (
     AnalysisResult,
     FrameTelemetry,
 )
+from app.core.detector import SKELETON_EDGES
 from app.core.video_io import RandomAccessFrameReader, VideoMetadata
 
 logger = logging.getLogger(__name__)
@@ -151,6 +152,7 @@ def build_ass_overlay_events(
     show_trail: bool,
     show_vector: bool,
     show_hud: bool,
+    show_skeleton: bool = True,
 ) -> str:
     """Build mpv ``ass-events`` payload aligned to native video pixel coordinates."""
     events: list[str] = []
@@ -201,9 +203,48 @@ def build_ass_overlay_events(
                 f"{{\\an7\\pos({x1},{ty})\\fnConsolas\\fs17\\b1\\bord1.5\\shad0\\1c{col}\\3c&H141010&}}{lbl}"
             )
 
+    # 2b. 9-Bone Skeleton Wireframe
+    if show_skeleton:
+        bs = chr(92)
+        sk_active_col = _ass_bgr_hex(56, 205, 255)
+        sk_idle_col = _ass_bgr_hex(110, 220, 180)
+        sk_hot_col = _ass_bgr_hex(251, 113, 133)
+        for box in ft.boxes:
+            if not box.keypoints:
+                continue
+            is_active = ft.active_target is not None and box.track_id in (
+                ft.active_target.track_id,
+                ft.active_target.track_id - 100_000,
+            )
+            col_sk = sk_active_col if is_active else sk_idle_col
+            seg_cmds: list[str] = []
+            for b_a, b_b in SKELETON_EDGES:
+                pa = box.keypoints.get(b_a)
+                pb = box.keypoints.get(b_b)
+                if pa is not None and pb is not None:
+                    q = _ass_line_quad(pa[0], pa[1], pb[0], pb[1], half_w=1.1 if is_active else 0.9)
+                    if q:
+                        seg_cmds.append(q)
+            if seg_cmds:
+                events.append(
+                    f"{{{bs}an7{bs}pos(0,0){bs}bord0{bs}shad0{bs}1c{col_sk}{bs}1a&H28&{bs}p1}}"
+                    f"{' '.join(seg_cmds)}{{{bs}p0}}"
+                )
+            if is_active and ft.nearest_bone and ft.nearest_bone in box.keypoints:
+                bx_i = int(round(box.keypoints[ft.nearest_bone][0]))
+                by_i = int(round(box.keypoints[ft.nearest_bone][1]))
+                dot_cmd = f"m {bx_i - 4} {by_i - 4} l {bx_i + 4} {by_i - 4} {bx_i + 4} {by_i + 4} {bx_i - 4} {by_i + 4}"
+                events.append(f"{{{bs}an7{bs}pos(0,0){bs}bord0{bs}shad0{bs}1c{sk_hot_col}{bs}p1}}{dot_cmd}{{{bs}p0}}")
+
     # 3. Target Vector + Crosshair Reticle
     if show_vector and ft.active_target is not None:
         tx, ty_f = ft.active_target.center
+        if ft.nearest_bone:
+            for box in ft.boxes:
+                if box.track_id in (ft.active_target.track_id, ft.active_target.track_id - 100_000):
+                    if ft.nearest_bone in box.keypoints:
+                        tx, ty_f = box.keypoints[ft.nearest_bone][0], box.keypoints[ft.nearest_bone][1]
+                    break
         vcol = _ass_color_for_severity(ft.active_severity)
         quad = _ass_line_quad(ch_x, ch_y, tx, ty_f, half_w=1.6)
         if quad:
@@ -225,12 +266,18 @@ def build_ass_overlay_events(
 
     # 4. Live Telemetry HUD
     if show_hud:
-        dist_str = f"{ft.distance_px:5.1f} px" if ft.distance_px is not None else "  --  px"
-        hud_txt = (
-            f"DIST: {dist_str}  |  VEL: {ft.speed_px_s:5.0f} px/s  |  "
-            f"LOCK: {ft.lock_frames:2d} fr  |  RISK: {risk_score}/100"
+        eff_d = (
+            ft.nearest_bone_dist_px
+            if (ft.nearest_bone_dist_px is not None and ft.distance_px is not None and ft.nearest_bone_dist_px < ft.distance_px)
+            else ft.distance_px
         )
-        bg_cmd = "m 14 14 l 620 14 620 56 14 56"
+        dist_str = f"{eff_d:5.1f} px" if eff_d is not None else "  --  px"
+        bone_tag = (ft.nearest_bone or "--").upper()[:8]
+        hud_txt = (
+            f"DIST: {dist_str} ({bone_tag}) | VEL: {ft.speed_px_s:5.0f} px/s | "
+            f"LOCK: {ft.lock_frames:2d}f | RISK: {risk_score}/100"
+        )
+        bg_cmd = "m 14 14 l 720 14 720 56 14 56"
         events.append(f"{{\\an7\\pos(0,0)\\bord1\\1c&H1C1614&\\1a&H38&\\3c&H5E4B3E&\\p1}}{bg_cmd}{{\\p0}}")
         events.append(
             f"{{\\an7\\pos(26,23)\\fnConsolas\\fs21\\b1\\bord1.5\\shad0\\1c&HF8F2EE&\\3c&H121010&}}{hud_txt}"
@@ -267,6 +314,7 @@ class FrameInspectCanvas(QWidget):
         self._crosshair_offset: tuple[int, int] = (0, 0)
 
         self.show_boxes: bool = True
+        self.show_skeleton: bool = True
         self.show_trail: bool = True
         self.show_vector: bool = True
         self.show_hud: bool = True
@@ -404,10 +452,44 @@ class FrameInspectCanvas(QWidget):
                     painter.setPen(col)
                     painter.drawText(lbl_bg.adjusted(4, 0, -2, 0), Qt.AlignmentFlag.AlignVCenter, lbl)
 
+            # 2b. 9-Bone Skeleton Wireframe
+            if self.show_skeleton:
+                for box in ft.boxes:
+                    if not box.keypoints:
+                        continue
+                    is_active = ft.active_target is not None and box.track_id in (
+                        ft.active_target.track_id,
+                        ft.active_target.track_id - 100_000,
+                    )
+                    sk_col = QColor("#38bdf8") if is_active else QColor(110, 231, 183, 190)
+                    painter.setPen(QPen(sk_col, 1.7 if is_active else 1.2))
+                    for b_a, b_b in SKELETON_EDGES:
+                        pa = box.keypoints.get(b_a)
+                        pb = box.keypoints.get(b_b)
+                        if pa is not None and pb is not None:
+                            painter.drawLine(to_screen(pa[0], pa[1]), to_screen(pb[0], pb[1]))
+                    for b_name, pt in box.keypoints.items():
+                        sp = to_screen(pt[0], pt[1])
+                        if is_active and ft.nearest_bone == b_name:
+                            painter.setPen(Qt.PenStyle.NoPen)
+                            painter.setBrush(QColor("#fb7185"))
+                            painter.drawEllipse(sp, 3.8, 3.8)
+                        else:
+                            painter.setPen(Qt.PenStyle.NoPen)
+                            painter.setBrush(sk_col)
+                            painter.drawEllipse(sp, 2.1, 2.1)
+
             # 3. Target Vector
             if self.show_vector and ft.active_target is not None:
                 p_ch = to_screen(ch_x, ch_y)
-                p_tg = to_screen(ft.active_target.center[0], ft.active_target.center[1])
+                tx, ty_v = ft.active_target.center
+                if ft.nearest_bone:
+                    for box in ft.boxes:
+                        if box.track_id in (ft.active_target.track_id, ft.active_target.track_id - 100_000):
+                            if ft.nearest_bone in box.keypoints:
+                                tx, ty_v = box.keypoints[ft.nearest_bone][0], box.keypoints[ft.nearest_bone][1]
+                            break
+                p_tg = to_screen(tx, ty_v)
                 vcol = _qcolor_for_severity(ft.active_severity)
                 painter.setPen(QPen(vcol, 2.0))
                 painter.drawLine(p_ch, p_tg)
@@ -425,17 +507,23 @@ class FrameInspectCanvas(QWidget):
 
         # 4. Live HUD Banner
         if self.show_hud and ft is not None:
-            hud_rect = QRectF(dst_x + 12.0, dst_y + 12.0, min(dst_w - 24.0, 520.0), 34.0)
+            hud_rect = QRectF(dst_x + 12.0, dst_y + 12.0, min(dst_w - 24.0, 595.0), 34.0)
             path = QPainterPath()
             path.addRoundedRect(hud_rect, 6.0, 6.0)
             painter.fillPath(path, QColor(15, 20, 30, 215))
             painter.setPen(QPen(QColor("#334155"), 1.0))
             painter.drawPath(path)
 
-            dist_s = f"{ft.distance_px:5.1f} px" if ft.distance_px is not None else "  --  px"
+            eff_d = (
+                ft.nearest_bone_dist_px
+                if (ft.nearest_bone_dist_px is not None and ft.distance_px is not None and ft.nearest_bone_dist_px < ft.distance_px)
+                else ft.distance_px
+            )
+            dist_s = f"{eff_d:5.1f} px" if eff_d is not None else "  --  px"
+            bone_tag = (ft.nearest_bone or "--").upper()[:8]
             hud_text = (
-                f"DIST: {dist_s}  |  VEL: {ft.speed_px_s:5.0f} px/s  |  "
-                f"LOCK: {ft.lock_frames:2d} fr  |  RISK: {self._risk_score}/100"
+                f"DIST: {dist_s} [{bone_tag}] | VEL: {ft.speed_px_s:5.0f} px/s | "
+                f"LOCK: {ft.lock_frames:2d}f | RISK: {self._risk_score}/100"
             )
             painter.setFont(QFont("Consolas", 9, QFont.Weight.Bold))
             painter.setPen(QColor("#f1f5f9"))
@@ -517,6 +605,7 @@ class PlayerWidget(QWidget):
 
         # Overlay preferences
         self.show_boxes: bool = True
+        self.show_skeleton: bool = True
         self.show_trail: bool = True
         self.show_vector: bool = True
         self.show_hud: bool = True
@@ -681,9 +770,11 @@ class PlayerWidget(QWidget):
         show_hud: bool,
         zoom_factor: float,
         crosshair_offset: tuple[int, int],
+        show_skeleton: bool = True,
     ) -> None:
         """Update viewport overlay toggles, 2x–4x zoom, and crosshair calibration offset."""
         self.show_boxes = show_boxes
+        self.show_skeleton = show_skeleton
         self.show_trail = show_trail
         self.show_vector = show_vector
         self.show_hud = show_hud
@@ -691,6 +782,7 @@ class PlayerWidget(QWidget):
         self._crosshair_offset = crosshair_offset
 
         self._inspect_canvas.show_boxes = show_boxes
+        self._inspect_canvas.show_skeleton = show_skeleton
         self._inspect_canvas.show_trail = show_trail
         self._inspect_canvas.show_vector = show_vector
         self._inspect_canvas.show_hud = show_hud
@@ -935,7 +1027,7 @@ class PlayerWidget(QWidget):
         if self._analysis is None or not self._analysis.frames:
             self._clear_mpv_osd()
             return
-        if not (self.show_boxes or self.show_trail or self.show_vector or self.show_hud):
+        if not (self.show_boxes or self.show_skeleton or self.show_trail or self.show_vector or self.show_hud):
             self._clear_mpv_osd()
             return
 
@@ -956,6 +1048,7 @@ class PlayerWidget(QWidget):
                 show_trail=self.show_trail,
                 show_vector=self.show_vector,
                 show_hud=self.show_hud,
+                show_skeleton=self.show_skeleton,
             )
             self._mpv.command(
                 "osd-overlay",

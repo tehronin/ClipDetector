@@ -382,6 +382,12 @@ class MainWindow(QMainWindow):
         self._chk_boxes.toggled.connect(self._on_overlay_toggled)
         ov_bar.addWidget(self._chk_boxes)
 
+        self._chk_skeleton = QCheckBox("Skeleton")
+        self._chk_skeleton.setToolTip("Render 9-bone enemy skeleton & highlight closest targeted joint")
+        self._chk_skeleton.setChecked(self.config.show_skeleton)
+        self._chk_skeleton.toggled.connect(self._on_overlay_toggled)
+        ov_bar.addWidget(self._chk_skeleton)
+
         self._chk_trail = QCheckBox("Aim Trail")
         self._chk_trail.setChecked(self.config.show_trail)
         self._chk_trail.toggled.connect(self._on_overlay_toggled)
@@ -477,6 +483,14 @@ class MainWindow(QMainWindow):
         self._lbl_clip_meta = QLabel("No clip loaded")
         self._lbl_clip_meta.setStyleSheet("color: #94a3b8; font-family: Consolas; font-size: 11px;")
         s_lay.addWidget(self._lbl_clip_meta)
+
+        self._lbl_behavior_profile = QLabel("Legitbot / Flick Profile: Run Analyze to measure graze & bone stats")
+        self._lbl_behavior_profile.setWordWrap(True)
+        self._lbl_behavior_profile.setStyleSheet(
+            "color: #cbd5e1; background: #0f172a; border: 1px solid #1e293b; "
+            "border-radius: 5px; padding: 6px 8px; font-family: Consolas; font-size: 10.5px;"
+        )
+        s_lay.addWidget(self._lbl_behavior_profile)
         vbox.addWidget(summary)
 
         # 2. Filter Pills
@@ -1380,6 +1394,7 @@ class MainWindow(QMainWindow):
         self._lbl_cnt_red.setText("RED: 0")
         self._lbl_cnt_ora.setText("ORANGE: 0")
         self._lbl_cnt_yel.setText("YELLOW: 0")
+        self._lbl_behavior_profile.setText("Legitbot / Flick Profile: Run Analyze to measure graze & bone stats")
         self._event_list.clear()
         self._visible_events.clear()
         self._set_reviewer_controls_enabled(False)
@@ -1415,6 +1430,22 @@ class MainWindow(QMainWindow):
         self._lbl_cnt_red.setText(f"RED: {counts[SEVERITY_RED]}")
         self._lbl_cnt_ora.setText(f"ORANGE: {counts[SEVERITY_ORANGE]}")
         self._lbl_cnt_yel.setText(f"YELLOW: {counts[SEVERITY_YELLOW]}")
+
+        bp = self._analysis.behavior_profile
+        dev_badge = "CUDA" if "CUDA" in self._analysis.compute_device else self._analysis.compute_device
+        graze_line = (
+            f"Graze avg: {bp.graze_mean_px:.1f}+/-{bp.graze_std_px:.1f}px "
+            f"(relock {bp.relock_count}/{bp.graze_count}, shots {bp.relock_shot_count})"
+            if bp.graze_count > 0
+            else f"Fast flicks: {bp.fast_flick_count} (0 grazes)"
+        )
+        lag_txt = f"{bp.median_strafe_lag_ms:.0f}ms" if bp.median_strafe_lag_ms is not None else "--"
+        sw_txt = f"{bp.min_target_switch_ms:.0f}ms" if bp.min_target_switch_ms is not None else "--"
+        self._lbl_behavior_profile.setText(
+            f"[{dev_badge}] Closet Index: {bp.closet_suspicion_score}/100  |  Bone Hops: {bp.bone_switch_count}\n"
+            f"{graze_line}\n"
+            f"Off-Center Bones: {bp.off_center_bone_pct:.0f}%  |  Strafe Lag: {lag_txt}  |  Switch: {sw_txt}"
+        )
 
         if self._video_meta is not None:
             eff = self._analysis.effective_fps
@@ -1576,6 +1607,7 @@ class MainWindow(QMainWindow):
 
     def _on_overlay_toggled(self) -> None:
         self.config.show_boxes = self._chk_boxes.isChecked()
+        self.config.show_skeleton = self._chk_skeleton.isChecked()
         self.config.show_trail = self._chk_trail.isChecked()
         self.config.show_vector = self._chk_vector.isChecked()
         self.config.show_hud = self._chk_hud.isChecked()
@@ -1595,6 +1627,7 @@ class MainWindow(QMainWindow):
             show_hud=self.config.show_hud,
             zoom_factor=self.config.zoom_factor,
             crosshair_offset=(self.config.crosshair_offset_x, self.config.crosshair_offset_y),
+            show_skeleton=self.config.show_skeleton,
         )
 
     def _set_playback_speed(self, speed: float) -> None:

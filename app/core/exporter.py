@@ -26,6 +26,7 @@ from app.core.analyzer import (
     AnalysisResult,
     FrameTelemetry,
 )
+from app.core.detector import SKELETON_EDGES
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +86,13 @@ def export_json_report(
                 "lock_radius_px": config.lock_radius_px,
                 "min_lock_frames": config.min_lock_frames,
                 "linearity_thresh": config.linearity_thresh,
+                "graze_band_px": config.graze_band_px,
+                "relock_max_frames": config.relock_max_frames,
+                "soft_lock_lag_ms": config.soft_lock_lag_ms,
+                "target_switch_max_ms": config.target_switch_max_ms,
             },
+            "pose_enabled": config.pose_enabled,
+            "compute_device": result.compute_device,
             "class_mapping": config.class_mapping.to_dict(),
         },
         "summary": {
@@ -96,6 +103,7 @@ def export_json_report(
             "false_positive_count": sum(1 for e in result.events if e.status == "false_positive"),
             "peak_speed_px_s": round(float(max(speeds, default=0.0)), 2),
             "mean_target_distance_px": round(float(np.mean(valid_dists)) if valid_dists else 0.0, 2),
+            "behavior_profile": result.behavior_profile.to_dict(),
         },
         "flagged_events": [ev.to_dict() for ev in result.events],
     }
@@ -125,6 +133,7 @@ def render_annotated_frame_bgr(
     trail_frames: list[FrameTelemetry],
     risk_score: int,
     show_boxes: bool = True,
+    show_skeleton: bool = True,
     show_trail: bool = True,
     show_vector: bool = True,
     show_hud: bool = True,
@@ -175,9 +184,45 @@ def render_annotated_frame_bgr(
                 cv2.LINE_AA,
             )
 
+    # 2b. 9-Bone Skeleton Wireframe & Active Locked Bone Highlight
+    if show_skeleton:
+        for box in ft.boxes:
+            if not box.keypoints:
+                continue
+            is_active = ft.active_target is not None and box.track_id in (
+                ft.active_target.track_id,
+                ft.active_target.track_id - 100_000,
+            )
+            bone_col = (255, 195, 70) if is_active else (180, 210, 95)
+            for b_a, b_b in SKELETON_EDGES:
+                pa = box.keypoints.get(b_a)
+                pb = box.keypoints.get(b_b)
+                if pa is not None and pb is not None:
+                    cv2.line(
+                        canvas,
+                        (int(round(pa[0])), int(round(pa[1]))),
+                        (int(round(pb[0])), int(round(pb[1]))),
+                        bone_col,
+                        1,
+                        cv2.LINE_AA,
+                    )
+            for b_name, pt in box.keypoints.items():
+                px_i, py_i = int(round(pt[0])), int(round(pt[1]))
+                if is_active and ft.nearest_bone == b_name:
+                    cv2.circle(canvas, (px_i, py_i), 4, (140, 65, 255), -1, cv2.LINE_AA)
+                else:
+                    cv2.circle(canvas, (px_i, py_i), 2, bone_col, -1, cv2.LINE_AA)
+
     # 3. Target Vector + Calibrated Crosshair Reticle
     if show_vector and ft.active_target is not None:
         tx, ty = int(round(ft.active_target.center[0])), int(round(ft.active_target.center[1]))
+        if ft.nearest_bone:
+            for box in ft.boxes:
+                if box.track_id in (ft.active_target.track_id, ft.active_target.track_id - 100_000):
+                    if ft.nearest_bone in box.keypoints:
+                        tx = int(round(box.keypoints[ft.nearest_bone][0]))
+                        ty = int(round(box.keypoints[ft.nearest_bone][1]))
+                    break
         vec_col = _severity_bgr(ft.active_severity)
         cv2.line(canvas, (ch_x, ch_y), (tx, ty), vec_col, 2, cv2.LINE_AA)
         cv2.circle(canvas, (tx, ty), 4, vec_col, -1, cv2.LINE_AA)
@@ -191,17 +236,23 @@ def render_annotated_frame_bgr(
     # 4. Live Telemetry HUD + Active Anomaly Alert Banner
     if show_hud:
         overlay = canvas.copy()
-        hud_w = min(w - 24, 590)
+        hud_w = min(w - 24, 680)
         cv2.rectangle(overlay, (14, 14), (14 + hud_w, 64), BGR_PANEL, -1)
         cv2.addWeighted(overlay, 0.78, canvas, 0.22, 0, canvas)
         cv2.rectangle(canvas, (14, 14), (14 + hud_w, 64), (65, 75, 95), 1)
 
-        dist_str = f"{ft.distance_px:5.1f} px" if ft.distance_px is not None else "  --  px"
-        hud_line = (
-            f"DIST: {dist_str}  |  VEL: {ft.speed_px_s:6.0f} px/s  |  "
-            f"LOCK: {ft.lock_frames:2d} fr  |  RISK: {risk_score}/100"
+        eff_d = (
+            ft.nearest_bone_dist_px
+            if (ft.nearest_bone_dist_px is not None and ft.distance_px is not None and ft.nearest_bone_dist_px < ft.distance_px)
+            else ft.distance_px
         )
-        cv2.putText(canvas, hud_line, (26, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.52, BGR_TEXT, 1, cv2.LINE_AA)
+        dist_str = f"{eff_d:5.1f} px" if eff_d is not None else "  --  px"
+        bone_tag = (ft.nearest_bone or "--").upper()[:8]
+        hud_line = (
+            f"DIST: {dist_str} [{bone_tag}] | VEL: {ft.speed_px_s:5.0f} px/s | "
+            f"LOCK: {ft.lock_frames:2d}f | RISK: {risk_score}/100"
+        )
+        cv2.putText(canvas, hud_line, (24, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.49, BGR_TEXT, 1, cv2.LINE_AA)
 
         if ft.active_severity and ft.active_label:
             sev_col = _severity_bgr(ft.active_severity)
@@ -329,6 +380,7 @@ class ExportVideoWorker(QThread):
                                 trail_frames=trail_slice,
                                 risk_score=risk_score,
                                 show_boxes=self.config.show_boxes,
+                                show_skeleton=self.config.show_skeleton,
                                 show_trail=self.config.show_trail,
                                 show_vector=self.config.show_vector,
                                 show_hud=self.config.show_hud,

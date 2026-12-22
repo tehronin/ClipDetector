@@ -79,6 +79,15 @@ class SettingsDialog(QDialog):
         self._sld_lin, self._lbl_lin = self._make_slider_row(850, 999, 1, "", scale=0.001, fmt="{:.3f}")
         form.addRow("Path Linearity Threshold:", self._wrap_slider(self._sld_lin, self._lbl_lin))
 
+        self._sld_graze, self._lbl_graze = self._make_slider_row(15, 80, 1, " px")
+        form.addRow("Magnet Graze FOV Band:", self._wrap_slider(self._sld_graze, self._lbl_graze))
+
+        self._sld_soft_lag, self._lbl_soft_lag = self._make_slider_row(20, 140, 5, " ms")
+        form.addRow("Soft-Lock Strafe Lag Max:", self._wrap_slider(self._sld_soft_lag, self._lbl_soft_lag))
+
+        self._sld_esp_sw, self._lbl_esp_sw = self._make_slider_row(40, 220, 5, " ms")
+        form.addRow("ESP Auto-Switch Max:", self._wrap_slider(self._sld_esp_sw, self._lbl_esp_sw))
+
         self._sld_conf, self._lbl_conf = self._make_slider_row(10, 90, 1, "", scale=0.01, fmt="{:.2f}")
         form.addRow("YOLO Confidence Floor:", self._wrap_slider(self._sld_conf, self._lbl_conf))
 
@@ -148,6 +157,12 @@ class SettingsDialog(QDialog):
         hint.setStyleSheet("color: #64748b; font-size: 11px;")
         cls_vbox.addWidget(hint)
 
+        self._chk_gpu = QCheckBox("Enable NVIDIA CUDA GPU Acceleration (automatic CPU fallback)")
+        cls_vbox.addWidget(self._chk_gpu)
+
+        self._chk_pose = QCheckBox("Enable YOLOv8-Pose 17-Keypoint Skeleton & Limb Tracking")
+        cls_vbox.addWidget(self._chk_pose)
+
         self._chk_cache = QCheckBox("Save sidecar detection cache (~/.clipguard/cache/) for instant reload")
         cls_vbox.addWidget(self._chk_cache)
         root.addWidget(grp_cls, 1)
@@ -198,9 +213,14 @@ class SettingsDialog(QDialog):
         self._sld_lock_rad.setValue(int(round(c.lock_radius_px * 10.0)))
         self._sld_lock_fr.setValue(int(c.min_lock_frames))
         self._sld_lin.setValue(int(round(c.linearity_thresh * 1000.0)))
+        self._sld_graze.setValue(int(round(c.graze_band_px)))
+        self._sld_soft_lag.setValue(int(round(c.soft_lock_lag_ms)))
+        self._sld_esp_sw.setValue(int(round(c.target_switch_max_ms)))
         self._sld_conf.setValue(int(round(c.yolo_conf * 100.0)))
         self._spn_ox.setValue(int(c.crosshair_offset_x))
         self._spn_oy.setValue(int(c.crosshair_offset_y))
+        self._chk_gpu.setChecked(bool(c.use_gpu))
+        self._chk_pose.setChecked(bool(c.pose_enabled))
         self._chk_cache.setChecked(bool(c.save_sidecar_cache))
 
     def _apply_preset_preview(self, preset_name: str) -> None:
@@ -212,6 +232,9 @@ class SettingsDialog(QDialog):
         self._sld_lock_rad.setValue(int(round(p.lock_radius_px * 10.0)))
         self._sld_lock_fr.setValue(int(p.min_lock_frames))
         self._sld_lin.setValue(int(round(p.linearity_thresh * 1000.0)))
+        self._sld_graze.setValue(int(round(p.graze_band_px)))
+        self._sld_soft_lag.setValue(int(round(p.soft_lock_lag_ms)))
+        self._sld_esp_sw.setValue(int(round(p.target_switch_max_ms)))
         self._sld_conf.setValue(int(round(p.yolo_conf * 100.0)))
 
     def _populate_model_classes(self, silent: bool = True) -> None:
@@ -282,6 +305,9 @@ class SettingsDialog(QDialog):
         new_lock_rad = round(self._sld_lock_rad.value() * 0.1, 2)
         new_lock_fr = int(self._sld_lock_fr.value())
         new_lin = round(self._sld_lin.value() * 0.001, 3)
+        new_graze = float(self._sld_graze.value())
+        new_soft_lag = float(self._sld_soft_lag.value())
+        new_esp_sw = float(self._sld_esp_sw.value())
 
         # Mark preset as Custom if sliders diverge from current named preset
         if c.preset in PRESETS:
@@ -292,6 +318,9 @@ class SettingsDialog(QDialog):
                 or abs(new_lock_rad - p.lock_radius_px) > 0.05
                 or new_lock_fr != p.min_lock_frames
                 or abs(new_lin - p.linearity_thresh) > 1e-3
+                or abs(new_graze - p.graze_band_px) > 0.5
+                or abs(new_soft_lag - p.soft_lock_lag_ms) > 1.0
+                or abs(new_esp_sw - p.target_switch_max_ms) > 1.0
             ):
                 c.preset = "Custom"
 
@@ -300,9 +329,14 @@ class SettingsDialog(QDialog):
         c.lock_radius_px = new_lock_rad
         c.min_lock_frames = new_lock_fr
         c.linearity_thresh = new_lin
+        c.graze_band_px = new_graze
+        c.soft_lock_lag_ms = new_soft_lag
+        c.target_switch_max_ms = new_esp_sw
         c.yolo_conf = new_conf
         c.crosshair_offset_x = int(self._spn_ox.value())
         c.crosshair_offset_y = int(self._spn_oy.value())
+        c.use_gpu = bool(self._chk_gpu.isChecked())
+        c.pose_enabled = bool(self._chk_pose.isChecked())
         c.save_sidecar_cache = bool(self._chk_cache.isChecked())
 
         if self._role_combos:

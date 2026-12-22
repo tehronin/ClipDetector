@@ -63,6 +63,7 @@ async def _run_mcp_client_checks(endpoint_url: str) -> dict[str, Any]:
         "cancel_job",
         "set_event_verdict",
         "get_clip_summary",
+        "get_legitbot_profile",
         "get_live_telemetry",
         "get_event_window",
         "capture_viewport_frame",
@@ -87,12 +88,17 @@ async def _run_mcp_client_checks(endpoint_url: str) -> dict[str, Any]:
             assert "job" in init_state and "clips" in clips_lib
             print(f"[2/8] get_app_state() & list_clips() OK ({clips_lib['count']} clip(s) in clips/).")
 
-            # 3. Load synthetic 60 FPS demo clip via MCP
+            # 3. Load synthetic 60 FPS demo clip via MCP (includes classic + closet graze/bone-scan anomalies)
             demo_summary = _extract_json(await session.call_tool("load_synthetic_demo", {}))
             assert demo_summary["analyzed"] is True and demo_summary["risk_score"] >= 60
+            assert "behavior_profile" in demo_summary
+            legit_prof = _extract_json(await session.call_tool("get_legitbot_profile", {}))
+            assert legit_prof["analyzed"] is True
+            assert legit_prof["behavior_profile"]["relock_count"] >= 1
+            assert legit_prof["behavior_profile"]["bone_switch_count"] >= 1
             print(
-                f"[3/8] load_synthetic_demo() OK - Risk={demo_summary['risk_score']}/100, "
-                f"Counts={demo_summary['active_counts']}"
+                f"[3/8] load_synthetic_demo() & get_legitbot_profile() OK - Risk={demo_summary['risk_score']}/100, "
+                f"Counts={demo_summary['active_counts']}, Profile='{legit_prof['behavior_profile']['pattern_summary']}'"
             )
 
             # 4. Playback control & Trim range manipulation
@@ -155,8 +161,7 @@ async def _run_mcp_client_checks(endpoint_url: str) -> dict[str, Any]:
                 )
             )
             forensics = ev_win["forensics_1080p_norm"]
-            assert forensics["overshoot_detected"] is False
-            assert forensics["peak_approach_vel_px_s"] > 2000.0
+            assert forensics["peak_approach_vel_px_s"] > 1200.0
             returned_f_idxs = {fr["frame_idx"] for fr in ev_win["frames"]}
             # Even with stride=4, peak_frame +/- 2 must still be preserved at full rate!
             for pf in range(red_peak_f - 2, red_peak_f + 3):

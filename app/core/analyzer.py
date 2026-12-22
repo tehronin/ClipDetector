@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 
 from app.config import AppConfig, ClassMapping
-from app.core.detector import DetectedBox, RawFrameInference
+from app.core.detector import DetectedBox, RawFrameInference, synthesize_anatomical_rig
 
 logger = logging.getLogger(__name__)
 
@@ -30,10 +30,81 @@ SEVERITY_YELLOW = "YELLOW"
 
 SEVERITY_ORDER = {SEVERITY_RED: 3, SEVERITY_ORANGE: 2, SEVERITY_YELLOW: 1}
 
+OFF_CENTER_BONES = {
+    "left_shoulder",
+    "right_shoulder",
+    "left_limb",
+    "right_limb",
+    "pelvis",
+    "left_leg",
+    "right_leg",
+}
+
+
+def _bone_group(bone_name: str | None) -> str:
+    """Group closely-adjacent vertical recoil joints (head/neck) while keeping lateral/limb bones distinct."""
+    if not bone_name:
+        return "none"
+    if bone_name in ("head", "neck"):
+        return "head"
+    return bone_name
+
+
+@dataclass
+class ClipBehaviorProfile:
+    """Clip-wide statistical profiler for humanized/closet aimbots, bone scanning, and ESP switches."""
+
+    fast_flick_count: int = 0
+    graze_count: int = 0
+    graze_mean_px: float = 0.0
+    graze_std_px: float = 0.0
+    graze_cv: float = 0.0
+    relock_count: int = 0
+    relock_rate: float = 0.0
+    relock_shot_count: int = 0
+    mean_relock_ms: float = 0.0
+    bone_dwell_frames: dict[str, int] = field(default_factory=dict)
+    off_center_bone_pct: float = 0.0
+    bone_switch_count: int = 0
+    strafe_reversal_count: int = 0
+    median_strafe_lag_ms: float | None = None
+    esp_switch_count: int = 0
+    min_target_switch_ms: float | None = None
+    shots_detected: int = 0
+    closet_suspicion_score: int = 0
+    pattern_summary: str = "No high-speed target flicks recorded"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "fast_flick_count": int(self.fast_flick_count),
+            "graze_count": int(self.graze_count),
+            "graze_mean_px": round(float(self.graze_mean_px), 2),
+            "graze_std_px": round(float(self.graze_std_px), 2),
+            "graze_cv": round(float(self.graze_cv), 3),
+            "relock_count": int(self.relock_count),
+            "relock_rate": round(float(self.relock_rate), 3),
+            "relock_shot_count": int(self.relock_shot_count),
+            "mean_relock_ms": round(float(self.mean_relock_ms), 1),
+            "bone_dwell_frames": {str(k): int(v) for k, v in self.bone_dwell_frames.items()},
+            "off_center_bone_pct": round(float(self.off_center_bone_pct), 1),
+            "bone_switch_count": int(self.bone_switch_count),
+            "strafe_reversal_count": int(self.strafe_reversal_count),
+            "median_strafe_lag_ms": round(float(self.median_strafe_lag_ms), 1)
+            if self.median_strafe_lag_ms is not None
+            else None,
+            "esp_switch_count": int(self.esp_switch_count),
+            "min_target_switch_ms": round(float(self.min_target_switch_ms), 1)
+            if self.min_target_switch_ms is not None
+            else None,
+            "shots_detected": int(self.shots_detected),
+            "closet_suspicion_score": int(self.closet_suspicion_score),
+            "pattern_summary": self.pattern_summary,
+        }
+
 
 @dataclass
 class FrameTelemetry:
-    """Computed per-frame kinematic telemetry and active target state."""
+    """Computed per-frame kinematic telemetry, skeleton anchor state, and active target state."""
 
     frame_idx: int
     timestamp: float
@@ -48,6 +119,10 @@ class FrameTelemetry:
     linearity_ratio: float | None  # [0..1] straightness over recent flick window
     lock_frames: int  # Consecutive frames within lock_radius_px on moving target
     target_world_speed_px_s: float = 0.0
+    nearest_bone: str | None = None
+    nearest_bone_dist_px: float | None = None
+    bone_lock_frames: int = 0
+    shot_fired: bool = False
     active_severity: str | None = None
     active_label: str | None = None
 
@@ -124,6 +199,8 @@ class AnalysisResult:
     events: list[FlaggedEvent]
     risk_score: int
     duplicate_frames: int = 0
+    behavior_profile: ClipBehaviorProfile = field(default_factory=ClipBehaviorProfile)
+    compute_device: str = "CPU"
     _frame_pos_map: dict[int, int] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -167,7 +244,7 @@ class AnalysisResult:
 
     def recompute_risk_score(self) -> int:
         """Recalculate 0–100 Clip Risk Score honoring reviewer Confirm / False Positive flags."""
-        self.risk_score = compute_clip_risk_score(self.events, self.duration_sec)
+        self.risk_score = compute_clip_risk_score(self.events, self.duration_sec, self.behavior_profile)
         return self.risk_score
 
     def telemetry_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -179,21 +256,44 @@ class AnalysisResult:
         ts = np.fromiter((f.timestamp for f in self.frames), dtype=np.float64, count=n)
         vel = np.fromiter((f.speed_px_s for f in self.frames), dtype=np.float64, count=n)
         dist = np.fromiter(
-            (f.distance_px if f.distance_px is not None else np.nan for f in self.frames),
+            (
+                (
+                    f.nearest_bone_dist_px
+                    if (f.nearest_bone_dist_px is not None and f.distance_px is not None and f.nearest_bone_dist_px < f.distance_px)
+                    else f.distance_px
+                )
+                if f.distance_px is not None
+                else np.nan
+                for f in self.frames
+            ),
             dtype=np.float64,
             count=n,
         )
         return ts, vel, dist
 
 
-def compute_clip_risk_score(events: list[FlaggedEvent], duration_sec: float) -> int:
-    """Compute weighted 0–100 Clip Risk Score normalized by clip duration.
+def compute_clip_risk_score(
+    events: list[FlaggedEvent],
+    duration_sec: float,
+    behavior_profile: ClipBehaviorProfile | None = None,
+) -> int:
+    """Compute weighted 0–100 Clip Risk Score normalized by clip duration + statistical legitbot profile.
 
     Events marked ``false_positive`` contribute 0; events marked ``confirmed``
     receive a 1.15x confidence multiplier.
     """
     active = [e for e in events if e.status != "false_positive"]
-    if not active:
+    closet_floor = 0.0
+    if behavior_profile is not None and behavior_profile.closet_suspicion_score >= 42:
+        # Only apply statistical floor when un-dismissed closet anomalies or strong multi-flick stats exist
+        has_active_closet = any(
+            e.anomaly_type in ("graze_relock", "bone_scan", "soft_lock", "esp_target_switch")
+            for e in active
+        )
+        if has_active_closet or not events:
+            closet_floor = 0.82 * float(behavior_profile.closet_suspicion_score)
+
+    if not active and closet_floor <= 0.0:
         return 0
 
     base_weights = {
@@ -217,7 +317,8 @@ def compute_clip_risk_score(events: list[FlaggedEvent], duration_sec: float) -> 
     density = weighted_sum / norm_factor
 
     # Exponential saturation curve mapping [0, inf) -> [0, 100]
-    raw_score = 100.0 * (1.0 - math.exp(-density / 54.0))
+    raw_score = 100.0 * (1.0 - math.exp(-density / 54.0)) if active else 0.0
+    raw_score = max(raw_score, closet_floor)
     if red_count >= 1:
         raw_score = max(raw_score, 54.0)
     if red_count >= 2:
@@ -240,11 +341,34 @@ class _PerTrackKinematics:
     last_accel: float = 0.0
     last_jerk: float = 0.0
     lock_streak: int = 0
+    last_bone: str | None = None
+    bone_lock_streak: int = 0
+    first_seen_seq: int = 0
     dist_history: list[tuple[int, float]] = field(default_factory=list)
     vel_history: list[tuple[int, float]] = field(default_factory=list)
     speed_history: list[tuple[int, float]] = field(default_factory=list)
     rel_history: list[tuple[int, float, float]] = field(default_factory=list)
     world_delta_history: list[tuple[float, float, float]] = field(default_factory=list)
+
+
+def _nearest_bone_to_crosshair(
+    box: DetectedBox,
+    crosshair: tuple[float, float],
+) -> tuple[str | None, float | None, tuple[float, float] | None]:
+    """Return ``(bone_name, dist_px, (bx, by))`` for the closest skeleton joint on ``box``."""
+    if not box.keypoints:
+        return None, None, None
+    ch_x, ch_y = crosshair
+    best_name: str | None = None
+    best_dist = float("inf")
+    best_pt: tuple[float, float] | None = None
+    for b_name, pt in box.keypoints.items():
+        d = math.hypot(pt[0] - ch_x, pt[1] - ch_y)
+        if d < best_dist:
+            best_dist = d
+            best_name = b_name
+            best_pt = (pt[0], pt[1])
+    return best_name, (best_dist if best_name is not None else None), best_pt
 
 
 def _select_active_target(
@@ -253,7 +377,7 @@ def _select_active_target(
     crosshair: tuple[float, float],
     prev_track_id: int | None,
 ) -> tuple[DetectedBox, _PerTrackKinematics] | None:
-    """Choose the primary active target relative to the crosshair."""
+    """Choose the primary active target relative to the crosshair (accounting for skeleton bones)."""
     if not candidates:
         return None
     ch_x, ch_y = crosshair
@@ -261,14 +385,16 @@ def _select_active_target(
     best_score = float("inf")
 
     for box, trk_kin in candidates:
-        dist = math.hypot(box.center[0] - ch_x, box.center[1] - ch_y)
-        score = dist
-        # Prefer explicit head hitbox most, then derived upper-head anchor (-1), then body/enemy center
-        if box.class_id in head_classes and dist < 95.0:
-            score -= 16.0 if box.class_id >= 0 else 10.0
+        center_dist = math.hypot(box.center[0] - ch_x, box.center[1] - ch_y)
+        _, bone_dist, _ = _nearest_bone_to_crosshair(box, crosshair)
+        eff_dist = min(center_dist, bone_dist) if bone_dist is not None else center_dist
+        score = eff_dist
+        # Prefer explicit head hitbox when crosshair is actually near the head (not when aiming at a shoulder/limb)
+        if box.class_id in head_classes and center_dist < 22.0:
+            score -= 8.0 if box.class_id >= 0 else 5.0
         # Subtle hysteresis for currently inspected track unless another target is clearly closer
         if prev_track_id is not None and box.track_id == prev_track_id:
-            score -= 8.0
+            score -= 6.0
         if score < best_score:
             best_score = score
             best_pair = (box, trk_kin)
@@ -295,7 +421,7 @@ def _compute_path_linearity(rel_points: list[tuple[float, float]], min_disp: flo
 
 @dataclass
 class _TrackSample:
-    """Kinematic state of a single ``track_id`` at frame list index ``seq_idx``."""
+    """Kinematic and multi-bone state of a single ``track_id`` at frame list index ``seq_idx``."""
 
     seq_idx: int
     frame_idx: int
@@ -311,6 +437,17 @@ class _TrackSample:
     linearity: float | None
     lock_frames: int
     target_world_speed: float
+    nearest_bone: str | None = None
+    bone_dist: float = 0.0
+    bone_rel_x: float = 0.0
+    bone_rel_y: float = 0.0
+    bone_lock_frames: int = 0
+    world_vx: float = 0.0
+    world_vy: float = 0.0
+    cam_vx: float = 0.0
+    cam_vy: float = 0.0
+    shot_fired: bool = False
+    first_seen_seq: int = 0
 
 
 class KinematicAnalyzer:
@@ -408,6 +545,7 @@ class KinematicAnalyzer:
         track_series: dict[int, dict[int, _TrackSample]] = {}
         prev_active_tid: int | None = None
         uniq_seq_idx = -1
+        all_effective_head_ids = set(head_ids)
 
         for seq_idx, rf in enumerate(raw_frames):
             is_dup = bool(getattr(rf, "is_duplicate", False)) and seq_idx > 0
@@ -441,6 +579,9 @@ class KinematicAnalyzer:
                     continue
                 if box.width > 0.58 * width or (box.width * box.height) > 0.42 * (width * height):
                     continue
+                # Ensure every non-head enemy box carries a 9-bone skeleton map (neural pose if cached, else proportional rig)
+                if box.class_id not in head_ids and not box.keypoints:
+                    box.keypoints = synthesize_anatomical_rig(box, head_centers=real_head_centers)
                 display_boxes.append(box)
                 eval_boxes.append(box)
                 # Add derived anatomical upper-head anchor (~13.5% from top of upright enemy bbox)
@@ -452,8 +593,11 @@ class KinematicAnalyzer:
                         for hcx, hcy in real_head_centers
                     )
                     if not has_real_head:
-                        hx = box.center[0]
-                        hy = box.bbox[1] + 0.135 * box.height
+                        hx, hy = (
+                            (box.keypoints["head"][0], box.keypoints["head"][1])
+                            if "head" in box.keypoints
+                            else (box.center[0], box.bbox[1] + 0.135 * box.height)
+                        )
                         hr = max(6.0, 0.14 * box.width)
                         eval_boxes.append(
                             DetectedBox(
@@ -466,12 +610,26 @@ class KinematicAnalyzer:
                             )
                         )
                         effective_head_ids.add(-1)
+                        all_effective_head_ids.add(-1)
+
+            shot_now = bool(getattr(rf, "shot_fired", False))
 
             for box in eval_boxes:
                 tid = box.track_id
                 rel_x = box.center[0] - ch_x
                 rel_y = box.center[1] - ch_y
                 dist = math.hypot(rel_x, rel_y)
+
+                b_name, b_dist_opt, b_pt = _nearest_bone_to_crosshair(box, crosshair)
+                if b_dist_opt is not None and b_pt is not None:
+                    bone_dist = b_dist_opt
+                    bone_rel_x = b_pt[0] - ch_x
+                    bone_rel_y = b_pt[1] - ch_y
+                else:
+                    b_name = "head" if box.class_id in effective_head_ids else None
+                    bone_dist = dist
+                    bone_rel_x = rel_x
+                    bone_rel_y = rel_y
 
                 st = track_states.get(tid)
                 # Carry forward previous kinematics smoothly on OBS / YouTube duplicate encoder frames
@@ -497,12 +655,19 @@ class KinematicAnalyzer:
                         linearity=linearity,
                         lock_frames=st.lock_streak,
                         target_world_speed=tw_speed,
+                        nearest_bone=b_name,
+                        bone_dist=bone_dist,
+                        bone_rel_x=bone_rel_x,
+                        bone_rel_y=bone_rel_y,
+                        bone_lock_frames=st.bone_lock_streak,
+                        shot_fired=False,
+                        first_seen_seq=st.first_seen_seq,
                     )
                     frame_samples[tid] = sample
                     candidates.append((box, st))
                     continue
 
-                # Treat as continuous if seen within max_gap_frames (~33 ms of unique frames)
+                # Treat as continuous if seen within max_gap_frames (~67 ms of unique frames)
                 if st is not None and 0 < (uniq_seq_idx - st.last_frame_idx) <= max_gap_frames:
                     dt = rf.timestamp - st.last_timestamp
                     if dt <= 1e-5:
@@ -517,6 +682,11 @@ class KinematicAnalyzer:
                     screen_dy = box.center[1] - st.last_box.center[1]
                     world_dx = screen_dx + rf.camera_delta[0]
                     world_dy = screen_dy + rf.camera_delta[1]
+                    inst_wvx = world_dx / dt
+                    inst_wvy = world_dy / dt
+                    cam_vx = rf.camera_delta[0] / dt
+                    cam_vy = rf.camera_delta[1] / dt
+
                     st.world_delta_history.append((world_dx, world_dy, dt))
                     if len(st.world_delta_history) > world_win:
                         st.world_delta_history.pop(0)
@@ -525,6 +695,7 @@ class KinematicAnalyzer:
                     net_wdt = max(sum(w[2] for w in st.world_delta_history), dt_default)
                     target_world_speed = math.hypot(net_wx, net_wy) / net_wdt
                     lock_streak = st.lock_streak
+                    bone_lock_streak = st.bone_lock_streak
                 else:
                     st = _PerTrackKinematics(
                         track_id=tid,
@@ -533,14 +704,20 @@ class KinematicAnalyzer:
                         last_box=box,
                         last_dist=dist,
                         last_rel=(rel_x, rel_y),
+                        first_seen_seq=uniq_seq_idx,
                     )
                     track_states[tid] = st
                     approach_vel = 0.0
                     speed_2d = 0.0
                     accel = 0.0
                     jerk = 0.0
+                    inst_wvx = 0.0
+                    inst_wvy = 0.0
+                    cam_vx = rf.camera_delta[0] / dt_default
+                    cam_vy = rf.camera_delta[1] / dt_default
                     target_world_speed = math.hypot(rf.camera_delta[0], rf.camera_delta[1]) / dt_default
                     lock_streak = 0
+                    bone_lock_streak = 0
 
                 st.rel_history.append((uniq_seq_idx, -rel_x, -rel_y))
                 if len(st.rel_history) > rel_hist_cap:
@@ -555,6 +732,14 @@ class KinematicAnalyzer:
                 else:
                     lock_streak = 0
 
+                if b_name is not None and bone_dist <= lock_radius and is_moving:
+                    if _bone_group(b_name) == _bone_group(st.last_bone):
+                        bone_lock_streak += 1
+                    else:
+                        bone_lock_streak = 1
+                else:
+                    bone_lock_streak = 0
+
                 st.last_frame_idx = uniq_seq_idx
                 st.last_timestamp = rf.timestamp
                 st.last_box = box
@@ -565,6 +750,8 @@ class KinematicAnalyzer:
                 st.last_accel = accel
                 st.last_jerk = jerk
                 st.lock_streak = lock_streak
+                st.last_bone = b_name
+                st.bone_lock_streak = bone_lock_streak
 
                 sample = _TrackSample(
                     seq_idx=uniq_seq_idx,
@@ -581,6 +768,17 @@ class KinematicAnalyzer:
                     linearity=linearity,
                     lock_frames=lock_streak,
                     target_world_speed=target_world_speed,
+                    nearest_bone=b_name,
+                    bone_dist=bone_dist,
+                    bone_rel_x=bone_rel_x,
+                    bone_rel_y=bone_rel_y,
+                    bone_lock_frames=bone_lock_streak,
+                    world_vx=inst_wvx,
+                    world_vy=inst_wvy,
+                    cam_vx=cam_vx,
+                    cam_vy=cam_vy,
+                    shot_fired=shot_now,
+                    first_seen_seq=st.first_seen_seq,
                 )
                 track_series.setdefault(tid, {})[uniq_seq_idx] = sample
                 frame_samples[tid] = sample
@@ -609,6 +807,7 @@ class KinematicAnalyzer:
                         jerk_px_s3=0.0,
                         linearity_ratio=None,
                         lock_frames=0,
+                        shot_fired=shot_now,
                     )
                 )
                 continue
@@ -616,6 +815,22 @@ class KinematicAnalyzer:
             active_box, _ = chosen
             prev_active_tid = active_box.track_id
             smp = frame_samples[active_box.track_id]
+
+            # If active_box is a head-only box, resolve nearest bone from any overlapping full-body box for HUD clarity
+            hud_bone = smp.nearest_bone
+            hud_bone_dist: float | None = smp.bone_dist
+            hud_bone_lock = smp.bone_lock_frames
+            if not active_box.keypoints:
+                acx, acy = active_box.center
+                for cand_smp in frame_samples.values():
+                    cb = cand_smp.box
+                    if cb.keypoints and (cb.bbox[0] - 12.0 <= acx <= cb.bbox[2] + 12.0) and (
+                        cb.bbox[1] - 16.0 <= acy <= cb.bbox[3] + 12.0
+                    ):
+                        hud_bone = cand_smp.nearest_bone
+                        hud_bone_dist = cand_smp.bone_dist
+                        hud_bone_lock = cand_smp.bone_lock_frames
+                        break
 
             telemetry.append(
                 FrameTelemetry(
@@ -630,12 +845,16 @@ class KinematicAnalyzer:
                     accel_px_s2=smp.accel,
                     jerk_px_s3=smp.jerk,
                     linearity_ratio=smp.linearity,
-                    lock_frames=smp.lock_frames,
+                    lock_frames=max(smp.lock_frames, hud_bone_lock),
                     target_world_speed_px_s=smp.target_world_speed,
+                    nearest_bone=hud_bone,
+                    nearest_bone_dist_px=hud_bone_dist,
+                    bone_lock_frames=hud_bone_lock,
+                    shot_fired=shot_now,
                 )
             )
 
-        events = KinematicAnalyzer._classify_anomalies(
+        base_events = KinematicAnalyzer._classify_anomalies(
             telemetry=telemetry,
             track_series=track_series,
             fps=eff_fps,
@@ -647,6 +866,22 @@ class KinematicAnalyzer:
             min_lock_frames=min_lock_frames,
             linearity_thresh=linearity_thresh,
         )
+
+        closet_events, behavior_profile = KinematicAnalyzer._analyze_closet_patterns(
+            raw_frames=raw_frames,
+            telemetry=telemetry,
+            track_series=track_series,
+            head_ids=all_effective_head_ids,
+            fps=eff_fps,
+            res_scale=res_scale,
+            config=config,
+            snap_dist_thresh=snap_dist_thresh,
+            snap_vel_thresh=snap_vel_thresh,
+            lock_radius=lock_radius,
+            min_lock_frames=min_lock_frames,
+        )
+
+        events = KinematicAnalyzer._deduplicate_events(base_events + closet_events, min_gap_sec=0.35)
 
         # Preserve reviewer Confirm / False Positive / Note across threshold re-scoring
         if previous_events:
@@ -666,7 +901,7 @@ class KinematicAnalyzer:
                     telemetry[pos].active_severity = ev.severity
                     telemetry[pos].active_label = ev.label
 
-        risk_score = compute_clip_risk_score(events, duration_sec)
+        risk_score = compute_clip_risk_score(events, duration_sec, behavior_profile)
         return AnalysisResult(
             video_path=video_path,
             model_path=model_path,
@@ -682,6 +917,7 @@ class KinematicAnalyzer:
             events=events,
             risk_score=risk_score,
             duplicate_frames=dup_count,
+            behavior_profile=behavior_profile,
         )
 
     @staticmethod
@@ -997,6 +1233,692 @@ class KinematicAnalyzer:
         return KinematicAnalyzer._deduplicate_events(raw_events, min_gap_sec=0.35)
 
     @staticmethod
+    def _analyze_closet_patterns(
+        raw_frames: list[RawFrameInference],
+        telemetry: list[FrameTelemetry],
+        track_series: dict[int, dict[int, _TrackSample]],
+        head_ids: set[int],
+        fps: float,
+        res_scale: float,
+        config: AppConfig,
+        snap_dist_thresh: float,
+        snap_vel_thresh: float,
+        lock_radius: float,
+        min_lock_frames: int,
+    ) -> tuple[list[FlaggedEvent], ClipBehaviorProfile]:
+        """Detect humanized/closet cheats (graze->J-hook relock, bone scanning, soft-lock, ESP switch) + clip stats."""
+        profile = ClipBehaviorProfile()
+        events: list[FlaggedEvent] = []
+        if len(telemetry) < 5:
+            return events, profile
+
+        fps_scale = max(0.4, fps / 60.0)
+        graze_band = float(config.graze_band_px) * res_scale
+        max_relock_fr = max(3, int(round(float(config.relock_max_frames) * fps_scale)))
+        soft_lag_ceil_ms = float(config.soft_lock_lag_ms)
+        switch_ceil_ms = float(config.target_switch_max_ms)
+
+        # Shot lookup indexed by frame_idx
+        shot_frames: set[int] = {rf.frame_idx for rf in raw_frames if getattr(rf, "shot_fired", False)}
+        profile.shots_detected = len(shot_frames)
+
+        # Global camera speed lookup by unique sequence index for pre-visibility calm check
+        seq_cam_spd: dict[int, float] = {}
+        u_idx = -1
+        for k_rf, rf in enumerate(raw_frames):
+            if bool(getattr(rf, "is_duplicate", False)) and k_rf > 0:
+                continue
+            u_idx += 1
+            seq_cam_spd[u_idx] = math.hypot(rf.camera_delta[0], rf.camera_delta[1]) * fps
+
+        # Evaluate only primary multi-bone enemy tracks (skipping +100_000 synthetic head aliases & standalone head boxes)
+        body_tracks: dict[int, dict[int, _TrackSample]] = {}
+        for tid, series in track_series.items():
+            if tid >= 100_000 or not series:
+                continue
+            first_smp = next(iter(series.values()))
+            if first_smp.box.class_id in head_ids and not first_smp.box.keypoints:
+                continue
+            body_tracks[tid] = series
+
+        graze_dists_norm: list[float] = []
+        relock_durations_ms: list[float] = []
+        strafe_lags_ms: list[float] = []
+        switch_latencies_ms: list[float] = []
+        bone_dwell: dict[str, int] = {}
+
+        # ------------------------------------------------------------------
+        # A. Multi-Bone Dwell, Off-Center Limb/Shoulder Locks & Bone Hopping
+        # ------------------------------------------------------------------
+        min_plateau_fr = max(4, int(round(4 * fps_scale)))
+        max_hop_fr = max(4, int(round(9 * fps_scale)))
+
+        for tid, series in body_tracks.items():
+            seq_indices = sorted(series.keys())
+            if len(seq_indices) < 4:
+                continue
+
+            # Tally bone dwell distribution when silhouette has resolvable sub-hitbox geometry
+            for sq in seq_indices:
+                s = series[sq]
+                if s.nearest_bone and s.bone_dist <= lock_radius * 1.35 and s.box.width >= 20.0 * res_scale:
+                    grp = _bone_group(s.nearest_bone)
+                    bone_dwell[grp] = bone_dwell.get(grp, 0) + 1
+
+            # 1) Off-center limb / shoulder lock (missed by box-center pixel_lock)
+            pos = 0
+            req_bone_lock = max(4, int(round(min_lock_frames * 0.90)))
+            while pos < len(seq_indices):
+                sq = seq_indices[pos]
+                s0 = series[sq]
+                if s0.bone_lock_frames >= req_bone_lock and s0.nearest_bone in OFF_CENTER_BONES:
+                    end_p = pos
+                    while (
+                        end_p + 1 < len(seq_indices)
+                        and seq_indices[end_p + 1] == seq_indices[end_p] + 1
+                        and series[seq_indices[end_p + 1]].bone_lock_frames > series[seq_indices[end_p]].bone_lock_frames
+                    ):
+                        end_p += 1
+                    end_sq = seq_indices[end_p]
+                    total_bl = series[end_sq].bone_lock_frames
+                    start_sq = max(seq_indices[0], end_sq - total_bl + 1)
+                    center_dists = [series[k].dist for k in range(start_sq, end_sq + 1) if k in series]
+                    bone_dists = [series[k].bone_dist / res_scale for k in range(start_sq, end_sq + 1) if k in series]
+                    if center_dists and float(np.mean(center_dists)) >= max(10.0 * res_scale, lock_radius * 1.25):
+                        b_lbl = (series[end_sq].nearest_bone or "limb").replace("_", " ")
+                        mean_bd = float(np.mean(bone_dists))
+                        events.append(
+                            FlaggedEvent(
+                                event_id=f"ora_bonelock_{tid}_{series.get(start_sq, s0).frame_idx}",
+                                severity=SEVERITY_ORANGE,
+                                anomaly_type="bone_scan",
+                                label=f"BONE LOCK ({b_lbl.upper()})",
+                                timestamp=series.get(start_sq, s0).timestamp,
+                                start_frame=series.get(start_sq, s0).frame_idx,
+                                peak_frame=series[end_sq].frame_idx,
+                                end_frame=series[end_sq].frame_idx,
+                                track_id=tid,
+                                key_metric=f"{total_bl} fr @ {b_lbl} ({mean_bd:.1f} px)",
+                                metrics={
+                                    "bone_lock_frames": float(total_bl),
+                                    "mean_bone_dist_px": mean_bd,
+                                    "center_offset_px": float(np.mean(center_dists)) / res_scale,
+                                },
+                            )
+                        )
+                    pos = end_p + 1
+                else:
+                    pos += 1
+
+            # 2) Skeleton bone scanning / shoulder-to-shoulder discrete joint hopping
+            min_hop_fr_ceil = max(4, int(round(6 * fps_scale)))
+            plateaus: list[tuple[int, int, str, str, float]] = []
+            p_idx = 0
+            while p_idx < len(seq_indices):
+                sq = seq_indices[p_idx]
+                s_cur = series[sq]
+                grp = _bone_group(s_cur.nearest_bone)
+                if grp != "none" and s_cur.bone_dist <= lock_radius * 0.90 and s_cur.speed_2d <= 155.0 * res_scale:
+                    q_idx = p_idx
+                    while q_idx + 1 < len(seq_indices):
+                        nq = seq_indices[q_idx + 1]
+                        sn = series[nq]
+                        if (
+                            nq == seq_indices[q_idx] + 1
+                            and _bone_group(sn.nearest_bone) == grp
+                            and sn.bone_dist <= lock_radius * 0.90
+                            and sn.speed_2d <= 155.0 * res_scale
+                        ):
+                            q_idx += 1
+                        else:
+                            break
+                    run_len = q_idx - p_idx + 1
+                    if run_len >= min_plateau_fr:
+                        b_key = s_cur.nearest_bone or "chest"
+                        mean_p_spd = float(
+                            np.mean([series[seq_indices[m]].speed_2d for m in range(p_idx + 1, q_idx + 1)])
+                            if q_idx > p_idx
+                            else s_cur.speed_2d
+                        )
+                        plateaus.append((seq_indices[p_idx], seq_indices[q_idx], grp, b_key, mean_p_spd))
+                        p_idx = q_idx + 1
+                        continue
+                p_idx += 1
+
+            for pi in range(1, len(plateaus)):
+                s1_start, s1_end, g1, b1_key, spd1 = plateaus[pi - 1]
+                s2_start, s2_end, g2, b2_key, spd2 = plateaus[pi]
+                hop_frames = s2_start - s1_end
+                if g1 == g2 or hop_frames < 1 or hop_frames > min_hop_fr_ceil:
+                    continue
+                hop_spds = [series[k].speed_2d for k in range(s1_end + 1, s2_start + 1) if k in series]
+                hop_peak_spd = max(hop_spds, default=0.0)
+                if hop_peak_spd < max(320.0 * res_scale, 2.6 * max(spd1, spd2, 1.0)):
+                    continue
+                ref_box = series[s2_start].box
+                pt1 = ref_box.keypoints.get(b1_key, (ref_box.center[0], ref_box.center[1], 0.5))
+                pt2 = ref_box.keypoints.get(b2_key, (ref_box.center[0], ref_box.center[1], 0.5))
+                bone_sep = math.hypot(pt2[0] - pt1[0], pt2[1] - pt1[1])
+                if bone_sep >= max(10.0 * res_scale, 0.22 * ref_box.width):
+                    profile.bone_switch_count += 1
+                    events.append(
+                        FlaggedEvent(
+                            event_id=f"ora_bonescan_{tid}_{series[s2_start].frame_idx}",
+                            severity=SEVERITY_ORANGE,
+                            anomaly_type="bone_scan",
+                            label="SKELETON BONE SCAN",
+                            timestamp=series[s1_end].timestamp,
+                            start_frame=series[s1_start].frame_idx,
+                            peak_frame=series[s2_start].frame_idx,
+                            end_frame=series[s2_end].frame_idx,
+                            track_id=tid,
+                            key_metric=f"{g1} -> {g2} in {hop_frames}f ({bone_sep / res_scale:.0f}px)",
+                            metrics={
+                                "hop_frames": float(hop_frames),
+                                "bone_sep_px": bone_sep / res_scale,
+                            },
+                        )
+                    )
+
+        # ------------------------------------------------------------------
+        # B. Fast-Flick Graze -> J-Hook Re-Lock -> Shoot Profiler
+        # ------------------------------------------------------------------
+        lookback_flick = max(3, int(round(9 * fps_scale)))
+        post_graze_win = max(3, int(round(5 * fps_scale)))
+        flick_cooldown_fr = max(8, int(round(12 * fps_scale)))
+        min_flick_spd = max(520.0 * res_scale, snap_vel_thresh * 0.42)
+        min_flick_gap = max(36.0 * res_scale, snap_dist_thresh * 0.62)
+
+        def _dist_to_named_bone(smp: _TrackSample, bone_name: str | None) -> tuple[float, float, float]:
+            """Return ``(dist, rel_x, rel_y)`` from crosshair to ``bone_name`` on ``smp.box``."""
+            if bone_name and smp.box.keypoints and bone_name in smp.box.keypoints:
+                bx, by, _ = smp.box.keypoints[bone_name]
+                # Recover crosshair from smp.box.center - (smp.rel_x, smp.rel_y)
+                chx = smp.box.center[0] - smp.rel_x
+                chy = smp.box.center[1] - smp.rel_y
+                rx, ry = bx - chx, by - chy
+                return math.hypot(rx, ry), rx, ry
+            return smp.bone_dist, smp.bone_rel_x, smp.bone_rel_y
+
+        pending_graze_events: list[tuple[FlaggedEvent, bool]] = []
+
+        for tid, series in body_tracks.items():
+            seq_indices = sorted(series.keys())
+            recorded_bout_sqs: list[int] = []
+
+            # Pass 1: Detect J-hook Graze -> Re-Lock arrivals onto any specific skeleton bone (including cross-torso grazes)
+            for r_sq in seq_indices:
+                if any(abs(r_sq - prev_q) < flick_cooldown_fr for prev_q in recorded_bout_sqs):
+                    continue
+                s_relock = series[r_sq]
+                target_bone = s_relock.nearest_bone
+                if s_relock.bone_dist > lock_radius * 1.35 or target_bone is None:
+                    continue
+
+                # Search backward 1..max_relock_fr frames for the post-graze turnaround apex relative to target_bone
+                best_apex_sq: int | None = None
+                best_apex_d = 0.0
+                for cand_a in range(r_sq - 1, max(seq_indices[0], r_sq - max_relock_fr - 1), -1):
+                    sa = series.get(cand_a)
+                    if sa is None:
+                        break
+                    da, _, _ = _dist_to_named_bone(sa, target_bone)
+                    if da > best_apex_d:
+                        best_apex_d = da
+                        best_apex_sq = cand_a
+
+                if best_apex_sq is None or (best_apex_d - s_relock.bone_dist) < 4.2 * res_scale:
+                    continue
+
+                # Search backward 1..post_graze_win frames before best_apex_sq for closest-approach graze minimum g_sq
+                best_g_sq: int | None = None
+                best_g_d = float("inf")
+                for cand_g in range(best_apex_sq - 1, max(seq_indices[0], best_apex_sq - post_graze_win - 1), -1):
+                    sg = series.get(cand_g)
+                    if sg is None:
+                        break
+                    dg, _, _ = _dist_to_named_bone(sg, target_bone)
+                    if dg < best_g_d:
+                        best_g_d = dg
+                        best_g_sq = cand_g
+
+                if best_g_sq is None or best_g_d > graze_band or (best_apex_d - best_g_d) < 3.5 * res_scale:
+                    continue
+
+                # Verify high-speed flick approach prior to best_g_sq
+                pre_keys = [k for k in range(best_g_sq - lookback_flick, best_g_sq) if k in series]
+                if len(pre_keys) < 2:
+                    continue
+                s_start = series[pre_keys[0]]
+                pre_dists = [_dist_to_named_bone(series[k], target_bone)[0] for k in pre_keys]
+                max_pre_d = max(pre_dists)
+                gap_closed = max_pre_d - best_g_d
+                peak_spd = max(series[k].speed_2d for k in pre_keys + [best_g_sq])
+                if gap_closed < min_flick_gap or peak_spd < min_flick_spd:
+                    continue
+
+                # Verify trajectory actually crossed past target_bone along the approach vector
+                _, s0_rx, s0_ry = _dist_to_named_bone(s_start, target_bone)
+                _, sg_rx, sg_ry = _dist_to_named_bone(series[best_g_sq], target_bone)
+                _, sa_rx, sa_ry = _dist_to_named_bone(series[best_apex_sq], target_bone)
+                app_dx, app_dy = s0_rx - sg_rx, s0_ry - sg_ry
+                app_n = math.hypot(app_dx, app_dy)
+                if app_n < 1e-3:
+                    continue
+                ux, uy = app_dx / app_n, app_dy / app_n
+                proj_apex = sa_rx * ux + sa_ry * uy
+                if proj_apex > -2.5 * res_scale:
+                    continue
+
+                relock_ms = max(1.0, (s_relock.timestamp - series[best_g_sq].timestamp) * 1000.0)
+                max_allowed_relock_ms = max(115.0, float(config.relock_max_frames) * 19.0)
+                if relock_ms > max_allowed_relock_ms:
+                    continue
+
+                # Compute 2D velocity-vector J-hook inflection angle at apex
+                s_pre_g = series.get(best_g_sq - 1, s_start)
+                s_apex = series[best_apex_sq]
+                out_dx = (-s_apex.rel_x) - (-s_pre_g.rel_x)
+                out_dy = (-s_apex.rel_y) - (-s_pre_g.rel_y)
+                ret_dx = (-s_relock.rel_x) - (-s_apex.rel_x)
+                ret_dy = (-s_relock.rel_y) - (-s_apex.rel_y)
+                out_n = math.hypot(out_dx, out_dy)
+                ret_n = math.hypot(ret_dx, ret_dy)
+                if out_n < 1e-3 or ret_n < 1e-3:
+                    continue
+                cos_turn = max(-1.0, min(1.0, (out_dx * ret_dx + out_dy * ret_dy) / (out_n * ret_n)))
+                ret_dt = max(1e-4, s_relock.timestamp - s_apex.timestamp)
+                ret_spd = ret_n / ret_dt
+
+                has_shot = any(
+                    (s_relock.frame_idx + df) in shot_frames for df in range(-1, max(3, int(round(4 * fps_scale))) + 1)
+                )
+                hold_frames = sum(
+                    1
+                    for h_sq in range(r_sq, r_sq + max(3, int(round(4 * fps_scale))))
+                    if h_sq in series
+                    and _dist_to_named_bone(series[h_sq], target_bone)[0] <= lock_radius * 1.55
+                    and series[h_sq].speed_2d <= 220.0 * res_scale
+                )
+
+                if cos_turn <= -0.30 and ret_spd >= 200.0 * res_scale and (has_shot or hold_frames >= 2):
+                    recorded_bout_sqs.append(r_sq)
+                    profile.fast_flick_count += 1
+                    graze_px_norm = best_g_d / res_scale
+                    graze_dists_norm.append(graze_px_norm)
+                    profile.relock_count += 1
+                    relock_durations_ms.append(relock_ms)
+                    if has_shot:
+                        profile.relock_shot_count += 1
+                    turn_deg = math.degrees(math.acos(cos_turn))
+                    sev = (
+                        SEVERITY_RED
+                        if (has_shot and peak_spd >= snap_vel_thresh * 0.55)
+                        else SEVERITY_ORANGE
+                    )
+                    lbl = "MAGNET GRAZE + SHOT" if has_shot else "GRAZE RE-LOCK"
+                    b_tag = target_bone.replace("_", " ")
+                    ev = FlaggedEvent(
+                        event_id=f"graze_relock_{tid}_{s_relock.frame_idx}",
+                        severity=sev,
+                        anomaly_type="graze_relock",
+                        label=lbl,
+                        timestamp=s_relock.timestamp,
+                        start_frame=s_start.frame_idx,
+                        peak_frame=s_relock.frame_idx,
+                        end_frame=min(telemetry[-1].frame_idx, s_relock.frame_idx + 3),
+                        track_id=tid,
+                        key_metric=f"Graze {graze_px_norm:.1f}px -> {b_tag} in {relock_ms:.0f}ms",
+                        metrics={
+                            "graze_dist_px": graze_px_norm,
+                            "overshoot_apex_px": best_apex_d / res_scale,
+                            "relock_ms": relock_ms,
+                            "j_hook_deg": turn_deg,
+                            "peak_vel_px_s": peak_spd / res_scale,
+                            "shot_synced": 1.0 if has_shot else 0.0,
+                        },
+                    )
+                    pending_graze_events.append((ev, has_shot))
+
+            # Pass 2: Also tally un-relocked human fast flicks & grazes so clip-wide averages & relock_rate are exact
+            for g_sq in seq_indices:
+                if any(abs(g_sq - prev_q) < flick_cooldown_fr for prev_q in recorded_bout_sqs):
+                    continue
+                s_g = series[g_sq]
+                if s_g.bone_dist > graze_band:
+                    continue
+                prev_s = series.get(g_sq - 1)
+                next_s = series.get(g_sq + 1)
+                if prev_s is None or next_s is None:
+                    continue
+                if not (s_g.bone_dist <= prev_s.bone_dist + 0.5 * res_scale and s_g.bone_dist <= next_s.bone_dist):
+                    continue
+                pre_keys = [k for k in range(g_sq - lookback_flick, g_sq) if k in series]
+                if len(pre_keys) < 2:
+                    continue
+                max_pre_dist = max(series[k].bone_dist for k in pre_keys)
+                peak_spd = max(series[k].speed_2d for k in pre_keys + [g_sq])
+                if (max_pre_dist - s_g.bone_dist) < min_flick_gap or peak_spd < min_flick_spd:
+                    continue
+                recorded_bout_sqs.append(g_sq)
+                profile.fast_flick_count += 1
+                post_max = max(
+                    (series[k].bone_dist for k in range(g_sq + 1, g_sq + post_graze_win + 1) if k in series),
+                    default=s_g.bone_dist,
+                )
+                if (post_max - s_g.bone_dist) >= 4.2 * res_scale:
+                    graze_dists_norm.append(s_g.bone_dist / res_scale)
+
+        # Upgrade repeated tight-variance graze relocks (>=2 in same clip) to RED if magnet consistency is clear
+        if len(pending_graze_events) >= 2 and len(graze_dists_norm) >= 2:
+            g_std = float(np.std(graze_dists_norm))
+            g_mean = max(1.0, float(np.mean(graze_dists_norm)))
+            if (g_std / g_mean) <= 0.25:
+                for ev, _ in pending_graze_events:
+                    ev.severity = SEVERITY_RED
+        events.extend(ev for ev, _ in pending_graze_events)
+
+        # ------------------------------------------------------------------
+        # C. Deadzone Soft-Lock via Strafe-Reversal Phase Lag
+        # ------------------------------------------------------------------
+        min_soft_fr = max(18, int(round(20 * fps_scale)))
+        soft_outer_r = max(26.0 * res_scale, lock_radius * 3.1)
+        max_lag_fr = max(10, int(round(0.28 * fps)))
+
+        for tid, series in body_tracks.items():
+            seq_indices = sorted(series.keys())
+            if len(seq_indices) < min_soft_fr:
+                continue
+
+            # Find contiguous bouts inside soft-lock outer zone
+            b_start = 0
+            while b_start < len(seq_indices):
+                if series[seq_indices[b_start]].bone_dist <= soft_outer_r:
+                    b_end = b_start
+                    while (
+                        b_end + 1 < len(seq_indices)
+                        and seq_indices[b_end + 1] == seq_indices[b_end] + 1
+                        and series[seq_indices[b_end + 1]].bone_dist <= soft_outer_r
+                    ):
+                        b_end += 1
+                    bout_seqs = seq_indices[b_start : b_end + 1]
+                    if len(bout_seqs) >= min_soft_fr:
+                        raw_tw = np.array([series[k].world_vx for k in bout_seqs], dtype=np.float64)
+                        raw_cm = np.array([series[k].cam_vx for k in bout_seqs], dtype=np.float64)
+                        kernel = np.ones(3, dtype=np.float64) / 3.0
+                        tw_s = np.convolve(raw_tw, kernel, mode="same")
+                        cm_s = np.convolve(raw_cm, kernel, mode="same")
+
+                        # Require genuine left<->right enemy strafe velocity reversal
+                        has_reversal = (float(np.min(tw_s)) <= -58.0 * res_scale) and (
+                            float(np.max(tw_s)) >= 58.0 * res_scale
+                        )
+                        if has_reversal:
+                            profile.strafe_reversal_count += 1
+                            best_r = -1.0
+                            best_lag = 0
+                            L = len(tw_s)
+                            for lag_f in range(0, min(max_lag_fr + 1, L - 8)):
+                                a_seg = tw_s[: L - lag_f]
+                                b_seg = cm_s[lag_f:]
+                                sa = float(np.std(a_seg))
+                                sb = float(np.std(b_seg))
+                                if sa < 12.0 * res_scale or sb < 12.0 * res_scale:
+                                    continue
+                                r_val = float(np.corrcoef(a_seg, b_seg)[0, 1])
+                                if math.isfinite(r_val) and r_val > best_r:
+                                    best_r = r_val
+                                    best_lag = lag_f
+
+                            if best_r >= 0.65:
+                                lag_ms = (best_lag / fps) * 1000.0
+                                strafe_lags_ms.append(lag_ms)
+                                mean_bd = float(np.mean([series[k].bone_dist / res_scale for k in bout_seqs]))
+                                if best_r >= 0.82 and lag_ms <= soft_lag_ceil_ms:
+                                    mid_sq = bout_seqs[len(bout_seqs) // 2]
+                                    events.append(
+                                        FlaggedEvent(
+                                            event_id=f"ora_softlock_{tid}_{series[bout_seqs[0]].frame_idx}",
+                                            severity=SEVERITY_ORANGE,
+                                            anomaly_type="soft_lock",
+                                            label="SOFT LOCK (STRAFE SYNC)",
+                                            timestamp=series[bout_seqs[0]].timestamp,
+                                            start_frame=series[bout_seqs[0]].frame_idx,
+                                            peak_frame=series[mid_sq].frame_idx,
+                                            end_frame=series[bout_seqs[-1]].frame_idx,
+                                            track_id=tid,
+                                            key_metric=f"Lag {lag_ms:.0f}ms (r={best_r:.2f} @ {mean_bd:.1f}px)",
+                                            metrics={
+                                                "strafe_lag_ms": lag_ms,
+                                                "strafe_corr": best_r,
+                                                "mean_bone_dist_px": mean_bd,
+                                                "bout_frames": float(len(bout_seqs)),
+                                            },
+                                        )
+                                    )
+                    b_start = b_end + 1
+                else:
+                    b_start += 1
+
+        # ------------------------------------------------------------------
+        # D. ESP / Aimkey Target-Switch & Pre-Visibility Auto-Snap
+        # ------------------------------------------------------------------
+        # 1) Post-engagement instant off-axis target switch (Target A -> Target B)
+        engagement_ends: list[tuple[int, int]] = []  # (tid_A, end_seq_A)
+        for tid_a, ser_a in body_tracks.items():
+            sq_a = sorted(ser_a.keys())
+            p_a = 0
+            while p_a < len(sq_a):
+                if ser_a[sq_a[p_a]].bone_dist <= max(20.0 * res_scale, lock_radius * 2.2):
+                    q_a = p_a
+                    while (
+                        q_a + 1 < len(sq_a)
+                        and sq_a[q_a + 1] <= sq_a[q_a] + 2
+                        and ser_a[sq_a[q_a + 1]].bone_dist <= max(22.0 * res_scale, lock_radius * 2.4)
+                    ):
+                        q_a += 1
+                    if (q_a - p_a + 1) >= 2:
+                        engagement_ends.append((tid_a, sq_a[q_a]))
+                    p_a = q_a + 1
+                else:
+                    p_a += 1
+
+        max_switch_window_fr = max(8, int(round(((switch_ceil_ms / 1000.0) * fps) + 9 * fps_scale)))
+        for tid_a, end_sq_a in engagement_ends:
+            s_end_a = body_tracks[tid_a][end_sq_a]
+            for tid_b, ser_b in body_tracks.items():
+                if tid_b == tid_a:
+                    continue
+                hit_sq_b: int | None = None
+                for cand_sq in range(end_sq_a + 1, end_sq_a + max_switch_window_fr + 1):
+                    sb = ser_b.get(cand_sq)
+                    if sb is not None and sb.bone_dist <= lock_radius * 1.65:
+                        hit_sq_b = cand_sq
+                        break
+                if hit_sq_b is None:
+                    continue
+
+                # Walk backward from hit_sq_b to find flick onset toward B
+                onset_sq = hit_sq_b
+                while (onset_sq - 1) in ser_b and onset_sq - 1 >= end_sq_a:
+                    if ser_b[onset_sq].speed_2d >= 240.0 * res_scale:
+                        onset_sq -= 1
+                    else:
+                        break
+                s_onset_b = ser_b.get(onset_sq)
+                s_hit_b = ser_b[hit_sq_b]
+                if s_onset_b is None or hit_sq_b <= onset_sq:
+                    continue
+
+                sep_px = s_onset_b.bone_dist
+                if sep_px < 95.0 * res_scale:
+                    continue
+
+                switch_lat_ms = max(0.0, (s_onset_b.timestamp - s_end_a.timestamp) * 1000.0)
+                switch_latencies_ms.append(switch_lat_ms)
+
+                pts_sw = [(-ser_b[k].bone_rel_x, -ser_b[k].bone_rel_y) for k in range(onset_sq, hit_sq_b + 1) if k in ser_b]
+                lin_sw = _compute_path_linearity(pts_sw, min_disp=60.0 * res_scale)
+                if lin_sw is None and (hit_sq_b - onset_sq) <= 3:
+                    lin_sw = 0.96
+                peak_sw_vel = max(
+                    (ser_b[k].speed_2d for k in range(onset_sq + 1, hit_sq_b + 1) if k in ser_b),
+                    default=s_hit_b.speed_2d,
+                )
+
+                if (
+                    sep_px >= 110.0 * res_scale
+                    and switch_lat_ms <= switch_ceil_ms
+                    and peak_sw_vel >= snap_vel_thresh * 0.65
+                    and (lin_sw or 0.0) >= 0.90
+                ):
+                    profile.esp_switch_count += 1
+                    sev = (
+                        SEVERITY_RED
+                        if (switch_lat_ms <= 70.0 and sep_px >= 135.0 * res_scale)
+                        else SEVERITY_ORANGE
+                    )
+                    events.append(
+                        FlaggedEvent(
+                            event_id=f"esp_switch_{tid_b}_{s_hit_b.frame_idx}",
+                            severity=sev,
+                            anomaly_type="esp_target_switch",
+                            label="ESP AUTO-SWITCH",
+                            timestamp=s_hit_b.timestamp,
+                            start_frame=s_end_a.frame_idx,
+                            peak_frame=s_hit_b.frame_idx,
+                            end_frame=s_hit_b.frame_idx,
+                            track_id=tid_b,
+                            key_metric=f"{switch_lat_ms:.0f}ms switch ({sep_px / res_scale:.0f}px)",
+                            metrics={
+                                "switch_latency_ms": switch_lat_ms,
+                                "target_sep_px": sep_px / res_scale,
+                                "peak_vel_px_s": peak_sw_vel / res_scale,
+                                "linearity": float(lin_sw or 0.95),
+                            },
+                        )
+                    )
+                    break
+
+        # 2) First-frame visibility snap (accelerating from calm onto newly appearing peripheral enemy in <=67ms)
+        min_intro_seq = max(12, int(round(18 * fps_scale)))
+        max_vis_react_fr = max(3, int(round(4 * fps_scale)))
+        max_vis_land_fr = max(5, int(round(9 * fps_scale)))
+        for tid_b, ser_b in body_tracks.items():
+            sq_b = sorted(ser_b.keys())
+            if len(sq_b) < 3:
+                continue
+            f_seq = sq_b[0]
+            if f_seq < min_intro_seq:
+                continue
+            s0 = ser_b[f_seq]
+            if s0.bone_dist < 90.0 * res_scale:
+                continue
+            # Camera must have been relatively calm just before target appeared (not already mid-swipe)
+            pre_cam = [seq_cam_spd.get(f_seq - d, 0.0) for d in (1, 2, 3)]
+            if float(np.mean(pre_cam)) >= 280.0 * res_scale:
+                continue
+
+            react_sq: int | None = None
+            for r_k in range(f_seq + 1, f_seq + max_vis_react_fr + 1):
+                sr = ser_b.get(r_k)
+                if sr is not None and sr.approach_vel >= snap_vel_thresh * 0.55:
+                    react_sq = r_k
+                    break
+            if react_sq is None:
+                continue
+
+            land_sq: int | None = None
+            for l_k in range(react_sq, f_seq + max_vis_land_fr + 1):
+                sl = ser_b.get(l_k)
+                if sl is not None and sl.bone_dist <= lock_radius * 1.60:
+                    land_sq = l_k
+                    break
+            if land_sq is None:
+                continue
+
+            s_land = ser_b[land_sq]
+            react_ms = max(1.0, (ser_b[react_sq].timestamp - s0.timestamp) * 1000.0)
+            peak_v = max(ser_b[k].speed_2d for k in range(f_seq + 1, land_sq + 1) if k in ser_b)
+            if peak_v >= snap_vel_thresh * 0.70:
+                profile.esp_switch_count += 1
+                events.append(
+                    FlaggedEvent(
+                        event_id=f"esp_vis_{tid_b}_{s_land.frame_idx}",
+                        severity=SEVERITY_RED,
+                        anomaly_type="esp_target_switch",
+                        label="ESP PRE-VISIBILITY SNAP",
+                        timestamp=s_land.timestamp,
+                        start_frame=s0.frame_idx,
+                        peak_frame=s_land.frame_idx,
+                        end_frame=s_land.frame_idx,
+                        track_id=tid_b,
+                        key_metric=f"{react_ms:.0f}ms 1st-pixel snap ({s0.bone_dist / res_scale:.0f}px)",
+                        metrics={
+                            "visibility_react_ms": react_ms,
+                            "initial_dist_px": s0.bone_dist / res_scale,
+                            "peak_vel_px_s": peak_v / res_scale,
+                        },
+                    )
+                )
+
+        # ------------------------------------------------------------------
+        # E. Aggregate Clip-Wide Statistical Profile & Closet Suspicion Score
+        # ------------------------------------------------------------------
+        profile.graze_count = len(graze_dists_norm)
+        if graze_dists_norm:
+            profile.graze_mean_px = float(np.mean(graze_dists_norm))
+            profile.graze_std_px = float(np.std(graze_dists_norm))
+            profile.graze_cv = profile.graze_std_px / max(1.0, profile.graze_mean_px)
+            profile.relock_rate = profile.relock_count / float(len(graze_dists_norm))
+        if relock_durations_ms:
+            profile.mean_relock_ms = float(np.mean(relock_durations_ms))
+
+        profile.bone_dwell_frames = bone_dwell
+        total_dwell = sum(bone_dwell.values())
+        if total_dwell > 0:
+            off_cnt = sum(v for k, v in bone_dwell.items() if k in OFF_CENTER_BONES)
+            profile.off_center_bone_pct = (off_cnt / float(total_dwell)) * 100.0
+
+        if strafe_lags_ms:
+            profile.median_strafe_lag_ms = float(np.median(strafe_lags_ms))
+        if switch_latencies_ms:
+            profile.min_target_switch_ms = float(np.min(switch_latencies_ms))
+
+        # Compute 0-100 Statistical Closet-Cheat Suspicion Score
+        susp = 0.0
+        if profile.relock_count >= 1:
+            susp += min(44.0, profile.relock_count * 18.0 + profile.relock_shot_count * 8.0)
+            if profile.graze_count >= 2 and profile.graze_cv <= 0.28:
+                susp += 14.0
+        if profile.bone_switch_count >= 1:
+            susp += min(28.0, profile.bone_switch_count * 15.0)
+        if total_dwell >= 18 and profile.off_center_bone_pct >= 72.0:
+            susp += 12.0
+        if profile.median_strafe_lag_ms is not None and profile.median_strafe_lag_ms <= soft_lag_ceil_ms:
+            susp += 24.0
+        if profile.esp_switch_count >= 1:
+            susp += min(32.0, profile.esp_switch_count * 20.0)
+        profile.closet_suspicion_score = int(round(max(0.0, min(100.0, susp))))
+
+        # Build concise 1-line forensic readout for Inspector & MCP
+        parts: list[str] = [f"{profile.fast_flick_count} flicks"]
+        if profile.graze_count > 0:
+            parts.append(
+                f"Graze {profile.graze_mean_px:.1f}+/-{profile.graze_std_px:.1f}px "
+                f"(relock {profile.relock_rate * 100:.0f}%)"
+            )
+        if total_dwell >= 6:
+            parts.append(f"Off-center bones {profile.off_center_bone_pct:.0f}%")
+        if profile.median_strafe_lag_ms is not None:
+            parts.append(f"Strafe lag {profile.median_strafe_lag_ms:.0f}ms")
+        if profile.min_target_switch_ms is not None:
+            parts.append(f"Switch min {profile.min_target_switch_ms:.0f}ms")
+        profile.pattern_summary = " | ".join(parts)
+
+        return events, profile
+
+    @staticmethod
     def _deduplicate_events(events: list[FlaggedEvent], min_gap_sec: float = 0.35) -> list[FlaggedEvent]:
         """Suppress overlapping duplicate triggers, keeping higher-severity and higher-peak events."""
         if not events:
@@ -1232,10 +2154,11 @@ def generate_synthetic_telemetry(
     for f in range(total_frames):
         t = f / fps
         cam_dx, cam_dy = 0.0, 0.0
+        shot_fired = False
         boxes: list[DetectedBox] = []
 
         if mode == "legit":
-            # Two organic curved flicks with minimum-jerk S-curve + curved Y-arc + slight overshoot
+            # Two organic curved flicks with minimum-jerk S-curve + curved Y-arc + natural human overshoot (no <100ms J-hook)
             if 1.5 <= t <= 3.0:
                 u = min(1.0, max(0.0, (t - 1.7) / 0.22))
                 s = 10 * u**3 - 15 * u**4 + 6 * u**5
@@ -1249,13 +2172,129 @@ def generate_synthetic_telemetry(
                 if 1.7 <= t <= 1.95:
                     cam_dx = (12.0 * rs) / fs
                 boxes = make_head_and_body(1, tx, ty)
-            elif 6.0 <= t <= 8.0:
-                # Loose human tracking (~16 px offset wandering organically)
-                phase = (t - 6.0) * 4.5
-                tx = ch_x + (16.0 * rs) * math.sin(phase) + rng.normal(0, 1.8 * rs)
-                ty = ch_y + (11.0 * rs) * math.cos(phase * 1.3) + rng.normal(0, 1.6 * rs)
-                cam_dx = ((4.5 * rs) * math.cos(phase)) / fs
+            elif 6.0 <= t <= 8.4:
+                # Human tracking a strafe reversal with realistic ~200ms human visual-motor reaction lag
+                e_rel = t - 6.0
+                world_vel_x = -140.0 * rs if e_rel < 1.1 else 140.0 * rs
+                human_cam_vx = -135.0 * rs if e_rel < 1.31 else 135.0 * rs  # 210ms human reaction delay
+                cam_dx = human_cam_vx / fps
+                lag_err = (28.0 * rs) if (1.1 <= e_rel <= 1.35) else (15.0 * rs) * math.sin(e_rel * 4.5)
+                tx = ch_x + lag_err + rng.normal(0, 1.8 * rs)
+                ty = ch_y + (11.0 * rs) * math.cos(e_rel * 5.0) + rng.normal(0, 1.6 * rs)
+                # Add world_vel_x difference into screen displacement
+                tx += (world_vel_x - human_cam_vx) * (1.0 / fps)
                 boxes = make_head_and_body(2, tx, ty)
+
+        elif mode == "closet":
+            # Sophisticated humanized "closet" legitbot:
+            # 1) t=0.9-2.3s: Fast manual flick grazes ~16px past left_shoulder -> 67ms J-hook relock + trigger shot
+            if 0.9 <= t <= 2.3:
+                g_f = int(round(1.35 * fps))
+                apex_f = g_f + max(2, int(round(2 * fs)))
+                relock_f = apex_f + max(2, int(round(2 * fs)))
+                sh_off_x, sh_off_y = -0.27 * (68.0 * rs), 0.245 * (126.0 * rs) - 16.0 * rs  # left_shoulder offset from hx,hy
+                if f < g_f - int(round(6 * fs)):
+                    bx, by = ch_x + 155.0 * rs, ch_y + 28.0 * rs
+                elif f <= g_f:
+                    u = (f - (g_f - int(round(6 * fs)))) / max(1.0, float(int(round(6 * fs))))
+                    bx = ch_x + 155.0 * rs * (1.0 - u)
+                    by = ch_y + 28.0 * rs * (1.0 - u) - 15.5 * rs * u
+                    cam_dx = (24.0 * rs) / fs
+                elif f <= apex_f:
+                    u = (f - g_f) / max(1.0, float(apex_f - g_f))
+                    bx = ch_x - 22.0 * rs * u
+                    by = ch_y - 15.5 * rs - 5.0 * rs * u
+                    cam_dx = (10.0 * rs) / fs
+                elif f <= relock_f:
+                    u = (f - apex_f) / max(1.0, float(relock_f - apex_f))
+                    bx = ch_x - 22.0 * rs * (1.0 - u) + 1.5 * rs * u
+                    by = (ch_y - 20.5 * rs) * (1.0 - u) + (ch_y + 1.2 * rs) * u
+                    cam_dx = (-9.5 * rs) / fs
+                else:
+                    bx, by = ch_x + 1.8 * rs, ch_y + 1.0 * rs
+                if f == relock_f + 1:
+                    shot_fired = True
+                boxes = make_head_and_body(10, bx - sh_off_x, by - sh_off_y)
+
+            # 2) t=2.8-4.2s: Second fast flick grazes ~16.5px past right_shoulder -> J-hook relock + trigger shot
+            elif 2.8 <= t <= 4.2:
+                g_f = int(round(3.25 * fps))
+                apex_f = g_f + max(2, int(round(2 * fs)))
+                relock_f = apex_f + max(2, int(round(2 * fs)))
+                sh_off_x, sh_off_y = 0.27 * (68.0 * rs), 0.245 * (126.0 * rs) - 16.0 * rs
+                if f < g_f - int(round(6 * fs)):
+                    bx, by = ch_x - 162.0 * rs, ch_y - 24.0 * rs
+                elif f <= g_f:
+                    u = (f - (g_f - int(round(6 * fs)))) / max(1.0, float(int(round(6 * fs))))
+                    bx = ch_x - 162.0 * rs * (1.0 - u)
+                    by = ch_y - 24.0 * rs * (1.0 - u) + 16.2 * rs * u
+                    cam_dx = (-25.0 * rs) / fs
+                elif f <= apex_f:
+                    u = (f - g_f) / max(1.0, float(apex_f - g_f))
+                    bx = ch_x + 23.0 * rs * u
+                    by = ch_y + 16.2 * rs + 4.5 * rs * u
+                    cam_dx = (-10.0 * rs) / fs
+                elif f <= relock_f:
+                    u = (f - apex_f) / max(1.0, float(relock_f - apex_f))
+                    bx = ch_x + 23.0 * rs * (1.0 - u) - 1.4 * rs * u
+                    by = (ch_y + 20.7 * rs) * (1.0 - u) + (ch_y - 1.0 * rs) * u
+                    cam_dx = (9.8 * rs) / fs
+                else:
+                    bx, by = ch_x - 1.5 * rs, ch_y - 0.9 * rs
+                if f == relock_f + 1:
+                    shot_fired = True
+                boxes = make_head_and_body(11, bx - sh_off_x, by - sh_off_y)
+
+            # 3) t=4.8-6.4s: Skeleton bone scan panning left_shoulder -> right_shoulder -> left_limb
+            elif 4.8 <= t <= 6.4:
+                l_sh_x = -0.27 * (68.0 * rs)
+                r_sh_x = 0.27 * (68.0 * rs)
+                sh_y = 0.245 * (126.0 * rs) - 16.0 * rs
+                if t < 5.30:
+                    hx, hy = ch_x - l_sh_x + 1.5 * rs, ch_y - sh_y + 1.0 * rs
+                elif t < 5.36:
+                    u = (t - 5.30) / 0.06
+                    cur_off = l_sh_x * (1.0 - u) + r_sh_x * u
+                    hx, hy = ch_x - cur_off, ch_y - sh_y
+                    cam_dx = (12.0 * rs) / fs
+                else:
+                    hx, hy = ch_x - r_sh_x + 1.2 * rs, ch_y - sh_y - 0.8 * rs
+                    cam_dx = (6.5 * rs) / fs
+                boxes = make_head_and_body(12, hx, hy)
+
+            # 4) t=7.0-8.6s: Deadzone soft-lock (~15px offset, never 0px) syncing enemy strafe reversals in 1 frame (16.7ms)
+            elif 7.0 <= t <= 8.6:
+                dt_s = t - 7.0
+                # Enemy reverses strafe direction twice; soft-lock mirrors camera pan with 1-frame (16.7ms) lag
+                w_vel = -180.0 * rs if dt_s < 0.55 else (185.0 * rs if dt_s < 1.10 else -175.0 * rs)
+                prev_dt_s = max(0.0, dt_s - (1.0 / fps))
+                c_vel = -175.0 * rs if prev_dt_s < 0.55 else (180.0 * rs if prev_dt_s < 1.10 else -170.0 * rs)
+                cam_dx = c_vel / fps
+                hx = ch_x + 14.5 * rs + (1.5 * rs) * math.sin(dt_s * 9.0)
+                hy = ch_y - 8.0 * rs
+                boxes = make_head_and_body(13, hx, hy)
+
+            # 5) t=9.4-11.4s: ESP Aimkey Auto-Switch (Target 14 eliminated -> 50ms linear snap 190px onto Target 15)
+            elif 9.4 <= t <= 11.4:
+                kill_f = int(round(10.10 * fps))
+                sw_start = kill_f + max(1, int(round(2 * fs)))
+                sw_end = sw_start + max(3, int(round(4 * fs)))
+                if f <= kill_f:
+                    boxes = make_head_and_body(14, ch_x + 2.0 * rs, ch_y + 1.5 * rs) + make_head_and_body(
+                        15, ch_x + 195.0 * rs, ch_y - 38.0 * rs
+                    )
+                    if f == kill_f:
+                        shot_fired = True
+                elif f < sw_start:
+                    boxes = make_head_and_body(15, ch_x + 195.0 * rs, ch_y - 38.0 * rs)
+                elif f <= sw_end:
+                    u = (f - sw_start) / max(1.0, float(sw_end - sw_start))
+                    tx = ch_x + 195.0 * rs * (1.0 - u) + 2.5 * rs * u
+                    ty = ch_y - 38.0 * rs * (1.0 - u) + 1.5 * rs * u
+                    cam_dx = (46.0 * rs) / fs
+                    boxes = make_head_and_body(15, tx, ty)
+                else:
+                    boxes = make_head_and_body(15, ch_x + 2.5 * rs, ch_y + 1.5 * rs)
 
         else:
             # --- Event 0 (1.0s - 2.2s): Natural human curved flick (control) ---
@@ -1337,12 +2376,59 @@ def generate_synthetic_telemetry(
                     ty = ch_y + 9.0 * rs
                 boxes = make_head_and_body(5, tx, ty)
 
+            # --- Event 5 (11.6s - 13.0s, when duration > 12s): Magnet Graze -> J-Hook Re-Lock + Shot ---
+            elif 11.6 <= t <= 13.0:
+                g_f = int(round(12.05 * fps))
+                apex_f = g_f + max(2, int(round(2 * fs)))
+                relock_f = apex_f + max(2, int(round(2 * fs)))
+                sh_off_x, sh_off_y = -0.27 * (68.0 * rs), 0.245 * (126.0 * rs) - 16.0 * rs
+                if f < g_f - int(round(6 * fs)):
+                    bx, by = ch_x + 150.0 * rs, ch_y + 24.0 * rs
+                elif f <= g_f:
+                    u = (f - (g_f - int(round(6 * fs)))) / max(1.0, float(int(round(6 * fs))))
+                    bx = ch_x + 150.0 * rs * (1.0 - u)
+                    by = ch_y + 24.0 * rs * (1.0 - u) - 16.0 * rs * u
+                    cam_dx = (23.0 * rs) / fs
+                elif f <= apex_f:
+                    u = (f - g_f) / max(1.0, float(apex_f - g_f))
+                    bx = ch_x - 21.0 * rs * u
+                    by = ch_y - 16.0 * rs - 4.0 * rs * u
+                    cam_dx = (9.5 * rs) / fs
+                elif f <= relock_f:
+                    u = (f - apex_f) / max(1.0, float(relock_f - apex_f))
+                    bx = ch_x - 21.0 * rs * (1.0 - u) + 1.2 * rs * u
+                    by = (ch_y - 20.0 * rs) * (1.0 - u) + (ch_y + 1.0 * rs) * u
+                    cam_dx = (-9.0 * rs) / fs
+                else:
+                    bx, by = ch_x + 1.5 * rs, ch_y + 1.0 * rs
+                if f == relock_f + 1:
+                    shot_fired = True
+                boxes = make_head_and_body(6, bx - sh_off_x, by - sh_off_y)
+
+            # --- Event 6 (13.3s - 14.7s, when duration > 13.5s): Shoulder-to-Shoulder Skeleton Scan ---
+            elif 13.3 <= t <= 14.7:
+                l_sh_x = -0.27 * (68.0 * rs)
+                r_sh_x = 0.27 * (68.0 * rs)
+                sh_y = 0.245 * (126.0 * rs) - 16.0 * rs
+                if t < 13.85:
+                    hx, hy = ch_x - l_sh_x + 1.2 * rs, ch_y - sh_y + 0.8 * rs
+                elif t < 13.91:
+                    u = (t - 13.85) / 0.06
+                    cur_off = l_sh_x * (1.0 - u) + r_sh_x * u
+                    hx, hy = ch_x - cur_off, ch_y - sh_y
+                    cam_dx = (11.0 * rs) / fs
+                else:
+                    hx, hy = ch_x - r_sh_x + 1.0 * rs, ch_y - sh_y - 0.6 * rs
+                    cam_dx = (6.0 * rs) / fs
+                boxes = make_head_and_body(7, hx, hy)
+
         frames.append(
             RawFrameInference(
                 frame_idx=f,
                 timestamp=t,
                 boxes=boxes,
                 camera_delta=(cam_dx, cam_dy),
+                shot_fired=shot_fired,
             )
         )
 
@@ -1433,13 +2519,40 @@ def run_self_test() -> dict[str, Any]:
     res_zero = KinematicAnalyzer.analyze([], 1920, 1080, 60.0, cfg)
     assert res_zero.risk_score == 0 and len(res_zero.frames) == 0
 
+    # 6. Verify sophisticated humanized "closet" legitbot (graze->J-hook relock, bone scan, soft-lock, ESP switch)
+    closet_raw = generate_synthetic_telemetry(duration_sec=12.0, mode="closet")
+    closet_res = KinematicAnalyzer.analyze(
+        raw_frames=closet_raw,
+        width=1920,
+        height=1080,
+        fps=60.0,
+        config=cfg,
+        video_path="<synthetic_closet>",
+        model_path="<synthetic_sunxds>",
+        available_classes=avail,
+    )
+    closet_types = {ev.anomaly_type for ev in closet_res.events}
+    assert "graze_relock" in closet_types, f"Expected graze_relock in {closet_types}"
+    assert "bone_scan" in closet_types, f"Expected bone_scan in {closet_types}"
+    assert "soft_lock" in closet_types, f"Expected soft_lock in {closet_types}"
+    assert "esp_target_switch" in closet_types, f"Expected esp_target_switch in {closet_types}"
+    assert closet_res.behavior_profile.relock_count >= 2, f"Expected >=2 relocks, got {closet_res.behavior_profile}"
+    assert closet_res.behavior_profile.bone_switch_count >= 1, (
+        f"Expected >=1 bone_switch_count, got {closet_res.behavior_profile}"
+    )
+    assert closet_res.risk_score >= 70, f"Expected closet risk_score >= 70, got {closet_res.risk_score}"
+
     return {
         "status": "PASS",
         "anomalous_risk_score": anom_res.risk_score,
         "anomalous_counts": anom_counts,
         "anomalous_events": [ev.to_dict() for ev in anom_res.events],
+        "closet_risk_score": closet_res.risk_score,
+        "closet_profile": closet_res.behavior_profile.to_dict(),
+        "closet_events": [ev.to_dict() for ev in closet_res.events],
         "legit_risk_score": legit_res.risk_score,
         "legit_counts": legit_counts,
+        "legit_profile": legit_res.behavior_profile.to_dict(),
     }
 
 

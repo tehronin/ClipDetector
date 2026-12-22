@@ -236,6 +236,10 @@ def main(argv: list[str] | None = None) -> int:
         summary = run_self_test()
         print("ClipGuard Self-Test:", summary["status"])
         print(f"  Anomalous Risk Score : {summary['anomalous_risk_score']}/100  {summary['anomalous_counts']}")
+        print(
+            f"  Closet Legitbot Score: {summary['closet_risk_score']}/100  "
+            f"({summary['closet_profile']['pattern_summary']})"
+        )
         print(f"  Legit Risk Score     : {summary['legit_risk_score']}/100  {summary['legit_counts']}")
         return 0
 

@@ -65,6 +65,7 @@ class TelemetrySnapshot:
     using_libmpv: bool = False
 
     show_boxes: bool = True
+    show_skeleton: bool = True
     show_trail: bool = True
     show_vector: bool = True
     show_hud: bool = True
@@ -78,6 +79,8 @@ class TelemetrySnapshot:
     trim_out_s: float = 0.0
 
     model_path: str = ""
+    pose_enabled: bool = True
+    use_gpu: bool = True
     preset: str = "Balanced"
     thresholds: dict[str, float] = field(default_factory=dict)
     crosshair_offset: tuple[int, int] = (0, 0)
@@ -166,6 +169,9 @@ def _serialize_frame_point(
             "track_id": int(tgt.track_id) if tgt is not None else None,
             "target_class": tgt.class_name if tgt is not None else None,
             "target_conf": round(float(tgt.conf), 3) if tgt is not None else None,
+            "nearest_bone": ft.nearest_bone,
+            "bone_dist_px": round(float(ft.nearest_bone_dist_px), 2) if ft.nearest_bone_dist_px is not None else None,
+            "shot_fired": bool(ft.shot_fired),
             "bbox": [round(float(v), 1) for v in tgt.bbox] if (include_bbox and tgt is not None) else None,
             "active_severity": ft.active_severity,
             "active_label": ft.active_label,
@@ -185,10 +191,16 @@ def _serialize_frame_point(
             row["linearity"] = round(float(ft.linearity_ratio), 4)
         if ft.lock_frames > 0:
             row["lock_frames"] = int(ft.lock_frames)
+        if ft.nearest_bone is not None:
+            row["nearest_bone"] = ft.nearest_bone
+        if ft.nearest_bone_dist_px is not None:
+            row["bone_dist_px"] = round(float(ft.nearest_bone_dist_px), 2)
         row["track_id"] = int(tgt.track_id)
         row["target_class"] = tgt.class_name
         if include_bbox:
             row["bbox"] = [round(float(v), 1) for v in tgt.bbox]
+    if ft.shot_fired:
+        row["shot_fired"] = True
     if abs(cam_delta[0]) >= 0.05 or abs(cam_delta[1]) >= 0.05:
         row["cam_dx"] = round(float(cam_delta[0]), 2)
         row["cam_dy"] = round(float(cam_delta[1]), 2)
@@ -275,6 +287,7 @@ class MCPBridge(QObject):
             self._snap.using_libmpv = w._player.using_mpv
 
             self._snap.show_boxes = c.show_boxes
+            self._snap.show_skeleton = c.show_skeleton
             self._snap.show_trail = c.show_trail
             self._snap.show_vector = c.show_vector
             self._snap.show_hud = c.show_hud
@@ -288,6 +301,8 @@ class MCPBridge(QObject):
             self._snap.trim_out_s = e_trim
 
             self._snap.model_path = c.model_path
+            self._snap.pose_enabled = c.pose_enabled
+            self._snap.use_gpu = c.use_gpu
             self._snap.preset = c.preset
             self._snap.thresholds = {
                 "min_snap_vel": c.min_snap_vel,
@@ -296,6 +311,10 @@ class MCPBridge(QObject):
                 "lock_radius_px": c.lock_radius_px,
                 "min_lock_frames": float(c.min_lock_frames),
                 "linearity_thresh": c.linearity_thresh,
+                "graze_band_px": c.graze_band_px,
+                "relock_max_frames": float(c.relock_max_frames),
+                "soft_lock_lag_ms": c.soft_lock_lag_ms,
+                "target_switch_max_ms": c.target_switch_max_ms,
                 "yolo_conf": c.yolo_conf,
                 "yolo_iou": c.yolo_iou,
             }
@@ -358,6 +377,7 @@ class MCPBridge(QObject):
                 "using_libmpv": s.using_libmpv,
                 "overlays": {
                     "boxes": s.show_boxes,
+                    "skeleton": s.show_skeleton,
                     "aim_trail": s.show_trail,
                     "target_vector": s.show_vector,
                     "live_hud": s.show_hud,
@@ -374,6 +394,9 @@ class MCPBridge(QObject):
                     "span_s": round(max(0.0, s.trim_out_s - s.trim_in_s), 3),
                 },
                 "model_path": s.model_path,
+                "pose_enabled": s.pose_enabled,
+                "use_gpu": s.use_gpu,
+                "compute_device": res.compute_device if res is not None else None,
                 "preset": s.preset,
                 "thresholds": dict(s.thresholds),
                 "crosshair_offset": list(s.crosshair_offset),
@@ -439,7 +462,33 @@ class MCPBridge(QObject):
             "peak_speed_px_s": round(float(max(speeds, default=0.0)), 1),
             "min_target_dist_px": round(float(min(valid_dists, default=0.0)), 2) if valid_dists else None,
             "mean_target_dist_px": round(float(np.mean(valid_dists)), 2) if valid_dists else None,
+            "compute_device": res.compute_device,
+            "behavior_profile": res.behavior_profile.to_dict(),
             "events": events_out,
+        }
+
+    def read_legitbot_profile(self) -> dict[str, Any]:
+        """Return clip-wide closet/humanized aimbot statistical profile & skeleton/ESP events."""
+        with self._lock:
+            res = self._snap.analysis
+            meta = self._snap.video_meta
+
+        if res is None:
+            return {
+                "analyzed": False,
+                "clip_loaded": meta is not None,
+                "message": "No analyzed clip in memory. Call run_analysis() first.",
+            }
+
+        closet_types = {"graze_relock", "bone_scan", "soft_lock", "esp_target_switch"}
+        closet_evs = [ev.to_dict() for ev in res.events if ev.anomaly_type in closet_types]
+        return {
+            "analyzed": True,
+            "video_path": res.video_path,
+            "compute_device": res.compute_device,
+            "risk_score": res.risk_score,
+            "behavior_profile": res.behavior_profile.to_dict(),
+            "closet_events": closet_evs,
         }
 
     def _busy_response(self, attempted_action: str) -> dict[str, Any]:
@@ -801,6 +850,8 @@ class MCPBridge(QObject):
         crosshair_offset_x: int | None = None,
         crosshair_offset_y: int | None = None,
         overlays: dict[str, bool] | None = None,
+        pose_enabled: bool | None = None,
+        use_gpu: bool | None = None,
     ) -> dict[str, Any]:
         def _do_cfg() -> dict[str, Any]:
             w = self._win
@@ -824,6 +875,9 @@ class MCPBridge(QObject):
                         "snap_hit_radius_px",
                         "lock_radius_px",
                         "linearity_thresh",
+                        "graze_band_px",
+                        "soft_lock_lag_ms",
+                        "target_switch_max_ms",
                         "yolo_conf",
                         "yolo_iou",
                     ):
@@ -832,6 +886,9 @@ class MCPBridge(QObject):
                             custom_changed = True
                     elif k == "min_lock_frames":
                         c.min_lock_frames = max(3, int(round(float(v))))
+                        custom_changed = True
+                    elif k == "relock_max_frames":
+                        c.relock_max_frames = max(2, int(round(float(v))))
                         custom_changed = True
                 if custom_changed and preset is None:
                     c.preset = "Custom"
@@ -843,11 +900,18 @@ class MCPBridge(QObject):
                 c.crosshair_offset_x = int(crosshair_offset_x)
             if crosshair_offset_y is not None:
                 c.crosshair_offset_y = int(crosshair_offset_y)
+            if pose_enabled is not None:
+                c.pose_enabled = bool(pose_enabled)
+            if use_gpu is not None:
+                c.use_gpu = bool(use_gpu)
 
             if overlays:
                 if "boxes" in overlays:
                     c.show_boxes = bool(overlays["boxes"])
                     w._chk_boxes.setChecked(c.show_boxes)
+                if "skeleton" in overlays:
+                    c.show_skeleton = bool(overlays["skeleton"])
+                    w._chk_skeleton.setChecked(c.show_skeleton)
                 if "aim_trail" in overlays:
                     c.show_trail = bool(overlays["aim_trail"])
                     w._chk_trail.setChecked(c.show_trail)
@@ -1246,6 +1310,7 @@ class MCPBridge(QObject):
             t_sec = float(self._snap.playhead_s if at_time_s is None else at_time_s)
             zf = float(self._snap.zoom_factor if zoom is None else zoom)
             show_boxes = self._snap.show_boxes
+            show_skeleton = self._snap.show_skeleton
             show_trail = self._snap.show_trail
             show_vector = self._snap.show_vector
             show_hud = self._snap.show_hud
@@ -1284,6 +1349,7 @@ class MCPBridge(QObject):
                     trail_frames=trail,
                     risk_score=res.risk_score,
                     show_boxes=show_boxes,
+                    show_skeleton=show_skeleton,
                     show_trail=show_trail,
                     show_vector=show_vector,
                     show_hud=show_hud,

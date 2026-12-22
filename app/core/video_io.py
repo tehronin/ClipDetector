@@ -266,6 +266,7 @@ class AnalysisWorker(QThread):
                         available_classes=avail,
                         previous_events=self.previous_events or cached["events"],
                     )
+                    res.compute_device = "Sidecar Cache"
                     self.analysisFinished.emit(res)
                     return
 
@@ -276,11 +277,14 @@ class AnalysisWorker(QThread):
                 )
 
             target_span = max(1, end_frame - start_frame + 1)
-            self.progressChanged.emit(0, target_span, "Loading YOLO model & ByteTrack...")
+            self.progressChanged.emit(0, target_span, "Loading YOLO + Pose models & ByteTrack...")
             detector = YoloDetector(
                 model_path=model_path,
                 conf_thresh=self.config.yolo_conf,
                 iou_thresh=self.config.yolo_iou,
+                use_gpu=self.config.use_gpu,
+                pose_enabled=self.config.pose_enabled,
+                pose_model_path=self.config.pose_model_path,
             )
 
             # Auto-populate class mapping if none mapped yet
@@ -335,10 +339,11 @@ class AnalysisWorker(QThread):
                     if (now - last_ui_tick) >= 0.06 or processed == target_span:
                         elapsed = max(now - t0, 1e-3)
                         proc_fps = processed / elapsed
+                        short_dev = "CUDA" if "CUDA" in detector.device_label else detector.device_label
                         self.progressChanged.emit(
                             processed,
                             max(target_span, processed),
-                            f"Analyzing clip frame {processed}/{max(target_span, processed)} ({proc_fps:.1f} fps)",
+                            f"[{short_dev}] Frame {processed}/{max(target_span, processed)} ({proc_fps:.1f} fps)",
                         )
                         last_ui_tick = now
             finally:
@@ -348,7 +353,7 @@ class AnalysisWorker(QThread):
                 self.analysisCancelled.emit()
                 return
 
-            self.progressChanged.emit(frame_idx, max(1, frame_idx), "Computing kinematics & anomaly score...")
+            self.progressChanged.emit(frame_idx, max(1, frame_idx), "Computing kinematics & legitbot profile...")
             result = KinematicAnalyzer.analyze(
                 raw_frames=raw_frames,
                 width=meta.width,
@@ -360,6 +365,7 @@ class AnalysisWorker(QThread):
                 available_classes=detector.names,
                 previous_events=self.previous_events,
             )
+            result.compute_device = detector.device_label
 
             if self.config.save_sidecar_cache:
                 save_inference_cache(result)
@@ -376,7 +382,7 @@ def build_synthetic_demo_session(
     width: int = 1280,
     height: int = 720,
     fps: float = 60.0,
-    duration_sec: float = 12.0,
+    duration_sec: float = 15.0,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> tuple[VideoMetadata, AnalysisResult]:
     """Render a playable synthetic FPS target-range MP4 and return its pre-analyzed session.
@@ -431,11 +437,16 @@ def build_synthetic_demo_session(
                     rad = max(6, int(0.5 * (x2 - x1)))
                     cv2.circle(frame, (cx, cy), rad, (75, 115, 225), -1, cv2.LINE_AA)
 
-            # Subtle in-game static center crosshair
+            # Subtle in-game static center crosshair (+ hitmarker flare on synthetic shots)
             cv2.line(frame, (ch_x - 8, ch_y), (ch_x - 3, ch_y), (180, 240, 180), 1)
             cv2.line(frame, (ch_x + 3, ch_y), (ch_x + 8, ch_y), (180, 240, 180), 1)
             cv2.line(frame, (ch_x, ch_y - 8), (ch_x, ch_y - 3), (180, 240, 180), 1)
             cv2.line(frame, (ch_x, ch_y + 3), (ch_x, ch_y + 8), (180, 240, 180), 1)
+            if getattr(rf, "shot_fired", False):
+                cv2.line(frame, (ch_x - 12, ch_y - 12), (ch_x - 5, ch_y - 5), (90, 225, 255), 2, cv2.LINE_AA)
+                cv2.line(frame, (ch_x + 5, ch_y + 5), (ch_x + 12, ch_y + 12), (90, 225, 255), 2, cv2.LINE_AA)
+                cv2.line(frame, (ch_x + 12, ch_y - 12), (ch_x + 5, ch_y - 5), (90, 225, 255), 2, cv2.LINE_AA)
+                cv2.line(frame, (ch_x - 5, ch_y + 5), (ch_x - 12, ch_y + 12), (90, 225, 255), 2, cv2.LINE_AA)
 
             cv2.putText(
                 frame,
